@@ -21,7 +21,12 @@
 
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Analysis/ValueTracking.h>
+#include <llvm/Support/KnownBits.h>
 
+#include "axtypes/refine.h"
+
+#include <set>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -116,36 +121,7 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
         }
     }
 
-    // Phase 3: refinement client.  The paper's refinement interface lowers a
-    // target observation to public when an externally-justified fact proves it
-    // collapses (e.g. SLH masking, an index bound).  Facts are supplied out of
-    // band: CLOU_CT_SAFE lists "line:col" locations whose address observation
-    // is proven safe.  This plays exactly the role phi_slh does in Case Study 2
-    // and changes no typing rule -- only the analysis input.
-    std::unordered_set<std::string> ct_safe_locs;
-    if (const char *env = ::getenv("CLOU_CT_SAFE")) {
-        std::string s(env), tok;
-        std::stringstream ss(s);
-        while (std::getline(ss, tok, ',')) {
-            if (!tok.empty()) { ct_safe_locs.insert(tok); }
-        }
-    }
-    const auto loc_of = [&] (int eid) -> std::string {
-        if (const llvm::Instruction *I = lookup(static_cast<NodeRef>(eid)).inst->get_inst()) {
-            if (const llvm::DebugLoc& dl = I->getDebugLoc()) {
-                return std::to_string(dl.getLine()) + ":" + std::to_string(dl.getCol());
-            }
-        }
-        return {};
-    };
-    axtypes::RefineOp refine = [&] (const std::string& obs, int eid,
-                                    axtypes::Ty tau) -> axtypes::Ty {
-        if (obs == "AddrObs" && !ct_safe_locs.empty() && ct_safe_locs.count(loc_of(eid)))
-            return axtypes::Ty(tau.a, tau.a);  // refined to public
-        return tau;
-    };
-
-    // Confidentiality seeds for the Clou threat model, then containment.
+    // Confidentiality seeds for the Clou threat model.
     // Default (universal-data-transmitter focus): seed a transient read <L,H>
     // iff its index arrives via addr_gep from an attacker-controlled value --
     // the array-indexing pattern an attacker can steer out of bounds (#1+#3).
@@ -165,7 +141,88 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
             }
         }
     }
-    const auto cr = axtypes::check_containment(g, refine);
+
+    // ---- Refinement (paper Section V.D), as a discharge registry --------------
+    const auto loc_of = [&] (int eid) -> std::string {
+        if (const llvm::Instruction *I = lookup(static_cast<NodeRef>(eid)).inst->get_inst())
+            if (const llvm::DebugLoc& dl = I->getDebugLoc())
+                return std::to_string(dl.getLine()) + ":" + std::to_string(dl.getCol());
+        return {};
+    };
+
+    // discharge procedure: known-bits single-cache-line confinement.
+    // Discharges stable_T(AddrObs(m)) ONLY when the effective address is
+    // provably confined to a single cache line (or constant).  Confining an
+    // index to a public *range* is NOT enough -- B[secret & 0xff] stays within
+    // [0,256) yet touches 256 cache lines, which is exactly the Spectre-v1 leak.
+    // So the gate is on the byte-span of the address at cache-line granularity,
+    // and it therefore *refuses* the masked-index leak.
+    constexpr uint64_t CACHE_LINE = 64;
+    const auto discharge_known_bits = [&] (int eid, uint64_t& span_out) -> bool {
+        span_out = ~0ull;
+        const llvm::Instruction *I = lookup(static_cast<NodeRef>(eid)).inst->get_inst();
+        if (!I) { return false; }
+        const llvm::Value *ptr = nullptr;
+        llvm::Align align;
+        if (const auto *L = llvm::dyn_cast<llvm::LoadInst>(I)) { ptr = L->getPointerOperand(); align = L->getAlign(); }
+        else if (const auto *S = llvm::dyn_cast<llvm::StoreInst>(I)) { ptr = S->getPointerOperand(); align = S->getAlign(); }
+        if (!ptr) { return false; }
+        const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr);
+        if (!GEP) { return false; }
+        const llvm::DataLayout& DL = I->getModule()->getDataLayout();
+        const uint64_t stride = DL.getTypeAllocSize(GEP->getResultElementType());
+        uint64_t span = 0;
+        for (const llvm::Value *idx : GEP->indices()) {
+            if (llvm::isa<llvm::ConstantInt>(idx)) { continue; }
+            llvm::KnownBits kb = llvm::computeKnownBits(idx, DL);
+            const llvm::APInt hi = ~kb.Zero;          // largest value consistent with known bits
+            const llvm::APInt lo = kb.One;            // smallest
+            const llvm::APInt rng = hi - lo;
+            if (rng.getActiveBits() > 40) { return false; }   // unbounded -> bail
+            span += rng.getZExtValue() * stride;
+        }
+        span_out = span;
+        if (span == 0) { return true; }                        // constant address: stable
+        // single cache line only if the varying window fits AND the access is
+        // line-aligned (so it cannot straddle a boundary).
+        if (span < CACHE_LINE && align.value() >= CACHE_LINE) { return true; }
+        return false;                                          // e.g. secret & 0xff -> REFUSE
+    };
+
+    // manual allowlist (audited, trusted -- no proof).
+    std::unordered_set<std::string> ct_safe_locs;
+    if (const char *env = ::getenv("CLOU_CT_SAFE")) {
+        std::string s(env), tok; std::stringstream ss(s);
+        while (std::getline(ss, tok, ',')) { if (!tok.empty()) { ct_safe_locs.insert(tok); } }
+    }
+
+    // 1) flag without refinement; 2) run the registry per flagged obligation
+    //    (cheapest first); 3) re-check with the refined types.
+    const auto cr0 = axtypes::check_containment(g);
+    axtypes::FactDB db;
+    for (const auto& v : cr0.violations) {
+        if (v.obs_name != "AddrObs") { continue; }   // only address obligations handled so far
+        uint64_t span = 0;
+        if (discharge_known_bits(v.eid, span)) {
+            db.add(v.obs_name, v.eid, "known-bits", loc_of(v.eid));
+        } else if (ct_safe_locs.count(loc_of(v.eid))) {
+            db.add(v.obs_name, v.eid, "manual", loc_of(v.eid));
+        }
+    }
+    const auto cr = axtypes::check_containment(g, axtypes::make_refine(db));
+
+    // Section-VII soundness invariant: refinement may only REMOVE flags.  If any
+    // flagged observation appears after refinement that was absent before, a
+    // discharge procedure raised a type -- a rule-(1) violation.
+    {
+        std::set<std::pair<std::string,int>> before;
+        for (const auto& v : cr0.violations) { before.insert({v.obs_name, v.eid}); }
+        for (const auto& v : cr.violations) {
+            assert(before.count({v.obs_name, v.eid}) &&
+                   "refinement added a flag: discharge procedure violated rule (1)");
+        }
+    }
+    if (!db.log().empty()) { db.dump(); }
 
     // Report transmitters matching the requested transmitter class (#1): Clou's
     // data/address modes (--deps=...,addr[_gep]) report address transmitters;

@@ -10,6 +10,7 @@
 #include "graph.h"
 #include "lattice.h"
 #include "typecheck.h"
+#include "refine.h"
 
 using namespace axtypes;
 
@@ -172,9 +173,43 @@ static void test_case_studies() {
     }
 }
 
+// --- refinement operator contract (paper Sec V.D) -------------------------
+static void test_refinement() {
+    // FactDB bookkeeping
+    FactDB db;
+    CHECK(!db.proves_stable_T("AddrObs", 6), "FactDB: undischarged obligation is not stable");
+    db.add("AddrObs", 6, "manual", "5:19");
+    CHECK(db.proves_stable_T("AddrObs", 6), "FactDB: discharged obligation records");
+    CHECK(db.log().size() == 1, "FactDB: audit log records the discharge");
+
+    RefineOp r = make_refine(db);
+    // rule (1): a discharged <L,H> is lowered to <L,L>, pi_A untouched
+    CHECK(r("AddrObs", 6, LEAK) == PUBLIC, "refine: discharged <L,H> -> <L,L>");
+    // undischarged obligation is identity
+    CHECK(r("AddrObs", 7, LEAK) == LEAK, "refine: undischarged is identity");
+    CHECK(r("CtrlObs", 6, LEAK) == LEAK, "refine: different obs family not discharged");
+    // cannot lower below pi_A: a genuinely architectural-secret stays <H,H>
+    db.add("AddrObs", 9, "manual", "");
+    CHECK(make_refine(db)("AddrObs", 9, SECRET) == SECRET, "refine: <H,H> cannot be lowered");
+
+    // differential invariant: refinement only REMOVES flags, never adds one.
+    Graph g = spectre_v1();
+    auto c0 = check_containment(g);               // no refinement
+    FactDB db2; db2.add("AddrObs", 16, "manual", "");   // discharge the transmitter
+    auto c1 = check_containment(g, make_refine(db2));
+    std::set<std::pair<std::string,int>> before;
+    for (const auto& v : c0.violations) before.insert({v.obs_name, v.eid});
+    bool only_removes = true;
+    for (const auto& v : c1.violations)
+        if (!before.count({v.obs_name, v.eid})) only_removes = false;
+    CHECK(only_removes, "refine: containment(refined) flags subset containment(unrefined)");
+    CHECK(c1.ok, "refine: discharging the sole transmitter restores containment");
+}
+
 int main() {
     test_rules();
     test_case_studies();
+    test_refinement();
     if (failures) { std::printf("\n%d FAILURE(S)\n", failures); return 1; }
     std::printf("\nALL PASS\n");
     return 0;
