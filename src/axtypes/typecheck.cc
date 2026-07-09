@@ -1,0 +1,106 @@
+#include "typecheck.h"
+
+namespace axtypes {
+
+namespace {
+
+// Least fixpoint of one component (A: use_rfx=false, T: use_rfx=true).
+std::map<int, bool> component_fixpoint(const Graph& g, bool use_rfx) {
+    std::map<int, bool> lvl;
+    for (const auto& [id, e] : g.events)
+        lvl[id] = use_rfx ? e.base.t : e.base.a;  // BASE
+
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        // RF: (w,r) in rf, w:l => r:l
+        for (const auto& [w, r] : g.rf)
+            if (lvl.count(w) && lvl.count(r) && lvl[w] && !lvl[r]) { lvl[r] = true; changed = true; }
+        // DATA: (x,y) in data, x:l => y:l
+        for (const auto& [x, y] : g.data)
+            if (lvl.count(x) && lvl.count(y) && lvl[x] && !lvl[y]) { lvl[y] = true; changed = true; }
+        // T-RFX: (w,r) in rfx, w:l => r:l   (target component only)
+        if (use_rfx)
+            for (const auto& [w, r] : g.rfx)
+                if (lvl.count(w) && lvl.count(r) && lvl[w] && !lvl[r]) { lvl[r] = true; changed = true; }
+    }
+    return lvl;
+}
+
+Ty join_all(const std::vector<Ty>& tys) {
+    Ty acc = PUBLIC;
+    for (const auto& t : tys) acc = acc.join(t);
+    return acc;
+}
+
+}  // namespace
+
+std::map<int, Ty> event_typing(const Graph& g) {
+    auto a = component_fixpoint(g, /*use_rfx=*/false);
+    auto t = component_fixpoint(g, /*use_rfx=*/true);
+    std::map<int, Ty> gamma;
+    for (const auto& [id, e] : g.events)
+        gamma[id] = Ty(a[id], t[id]);  // invariant lA<=lT preserved (Lemma 1)
+    return gamma;
+}
+
+Typing::Typing(const Graph& g, RefineOp refine)
+    : g_(g), gamma_(event_typing(g)), refine_(std::move(refine)) {}
+
+Ty Typing::eval(int eid) const { return refine_("ValObs", eid, gamma_.at(eid)); }
+
+Ty Typing::ValObs(int eid) const { return eval(eid); }
+
+Ty Typing::AddrTy(int m) const {
+    Ty tau = g_.events.at(m).base_addr;
+    for (int e : g_.preds(g_.addr, m)) tau = tau.join(eval(e));
+    return refine_("AddrObs", m, tau);
+}
+
+Ty Typing::DataTy(int w) const {
+    std::vector<Ty> tys;
+    for (int e : g_.preds(g_.data, w)) tys.push_back(eval(e));
+    return refine_("StoreObs", w, join_all(tys));
+}
+
+Ty Typing::PredTy(int b) const {
+    std::vector<Ty> tys;
+    for (int e : g_.preds(g_.data, b)) tys.push_back(eval(e));
+    return refine_("PredObs", b, join_all(tys));
+}
+
+Ty Typing::CtrlTy(int u) const {
+    // A ctrl predecessor is a branch (paper convention) -> use its predicate
+    // type; or, when branches are not reified as events (Clou convention, where
+    // ctrl originates from the deciding read directly), use that event's value
+    // type.  Both express "u's execution leaks the controlling value".
+    std::vector<Ty> tys;
+    for (int c : g_.preds(g_.ctrl, u)) {
+        const Event& ce = g_.events.at(c);
+        tys.push_back(ce.kind == Kind::Branch ? PredTy(c) : eval(c));
+    }
+    return refine_("CtrlObs", u, join_all(tys));
+}
+
+std::vector<std::pair<std::string, int>> cache_observer_obsset(const Graph& g) {
+    std::vector<std::pair<std::string, int>> obs;
+    for (const Event *e : g.memory_events()) {
+        obs.emplace_back("AddrObs", e->id);
+        obs.emplace_back("CtrlObs", e->id);
+    }
+    return obs;
+}
+
+ContainResult check_containment(const Graph& g, RefineOp refine) {
+    Typing ty(g, refine);
+    ContainResult res;
+    for (const auto& [obs_name, eid] : cache_observer_obsset(g)) {
+        Ty tau = (obs_name == "AddrObs") ? ty.AddrTy(eid) : ty.CtrlTy(eid);
+        if (!tau.stable())
+            res.violations.push_back({obs_name, eid, tau, g.events.at(eid).name});
+    }
+    res.ok = res.violations.empty();
+    return res;
+}
+
+}  // namespace axtypes
