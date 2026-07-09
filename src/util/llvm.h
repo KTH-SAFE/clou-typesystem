@@ -7,6 +7,7 @@
 
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/Module.h>
 
@@ -26,6 +27,10 @@ std::optional<int> getelementptr_min_offset(const llvm::GetElementPtrInst *GEP);
 std::optional<int> getelementptr_max_offset(const llvm::GetElementPtrInst *GEP);
 
 bool contains_struct(const llvm::Type *T);
+
+/** Best-effort pointee type of a pointer-producing value under opaque pointers.
+ * Returns nullptr if the pointee type cannot be determined from the value alone. */
+const llvm::Type *get_pointee_type(const llvm::Value *V);
 
 bool pointer_is_read_only(const llvm::Value *P);
 
@@ -62,6 +67,12 @@ template <class OutputIt>
 OutputIt parse_annotations(const llvm::Module& M, OutputIt out) {
 
     // Global Annotations
+    //
+    // Under opaque pointers (LLVM >= 15) the per-field bitcast ConstantExprs
+    // that used to wrap the annotated value and the annotation-string global
+    // are gone: the struct fields now point directly at the underlying values.
+    // Using stripPointerCasts() handles both the typed- and opaque-pointer
+    // layouts.
     if (const llvm::GlobalVariable *G = M.getNamedGlobal("llvm.global.annotations")) {
         assert(G->getNumOperands() == 1);
         const llvm::Value *V = G->getOperand(0);
@@ -69,9 +80,11 @@ OutputIt parse_annotations(const llvm::Module& M, OutputIt out) {
         for (const llvm::Value *V : CA->operands()) {
             const llvm::ConstantStruct *CS = llvm::cast<llvm::ConstantStruct>(V);
             assert(CS->getNumOperands() == 5);
-            const llvm::Value *annotated = CS->getOperand(0)->getOperand(0);
-            const llvm::GlobalVariable *GV_str = llvm::cast<llvm::GlobalVariable>(CS->getOperand(1)->getOperand(0));
-            const llvm::ConstantDataArray *A_str = llvm::cast<llvm::ConstantDataArray>(GV_str->getOperand(0));
+            const llvm::Value *annotated = CS->getOperand(0)->stripPointerCasts();
+            const auto *GV_str = llvm::dyn_cast<llvm::GlobalVariable>(CS->getOperand(1)->stripPointerCasts());
+            if (!GV_str || !GV_str->hasInitializer()) { continue; }
+            const auto *A_str = llvm::dyn_cast<llvm::ConstantDataArray>(GV_str->getInitializer());
+            if (!A_str || !A_str->isCString()) { continue; }
             const std::string str = A_str->getAsCString().str();
             *out++ = std::make_pair(annotated, str);
         }

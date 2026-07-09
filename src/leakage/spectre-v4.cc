@@ -47,7 +47,7 @@ bool SpectreV4_Detector::filter() const {
             // if source doesn't have incoming ADDR dependency, then apply LLVM's AA
             const auto addrs = aeg.get_nodes(Direction::IN, action.src, aeg::Edge::Kind::ADDR);
             if (addrs.empty()) {
-                if (aeg.check_alias(action.src, action.dst) == llvm::NoAlias) {
+                if (aeg.check_alias(action.src, action.dst) == llvm::AliasResult::NoAlias) {
                     llvm::errs() << "SpectreV4_Detector::filter(): filtered\n";
                     return true;
                 }

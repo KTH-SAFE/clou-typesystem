@@ -81,7 +81,7 @@ struct Value {
                 
                 // remove all aliasing entries in STB and MEM
                 const auto invalidate = [&AA, pointer] (const llvm::Value *V) {
-                    return AA.alias(V, pointer) != llvm::NoAlias;
+                    return AA.alias(V, pointer) != llvm::AliasResult::NoAlias;
                 };
                 
                 std::erase_if(out.stb, [&] (const STBEntry& stb_ent) -> bool {
@@ -128,7 +128,7 @@ struct Value {
         
         for (const STBEntry& ent_a : a.stb) {
             for (const STBEntry& ent_b : b.stb) {
-                if (AA.alias(ent_a.pointer, ent_b.pointer) == llvm::MustAlias) {
+                if (AA.alias(ent_a.pointer, ent_b.pointer) == llvm::AliasResult::MustAlias) {
                     const unsigned staleness = std::min(ent_a.staleness, ent_b.staleness);
                     STBEntry ent_out1 = {
                         .pointer = ent_a.pointer,
@@ -147,7 +147,7 @@ struct Value {
         // Meet memory (alias intersection)
         for (const llvm::Value *store_a : a.mem) {
             for (const llvm::Value *store_b : b.mem) {
-                if (AA.alias(store_a, store_b) == llvm::MustAlias) {
+                if (AA.alias(store_a, store_b) == llvm::AliasResult::MustAlias) {
                     out.mem.insert(store_a);
                     out.mem.insert(store_b);
                 }
@@ -304,7 +304,7 @@ struct SSBControlPass final: public llvm::FunctionPass {
                 const llvm::Value *pointer = LI->getPointerOperand();
                 const auto& in = i_ins.at(LI);
                 const auto mem_it = std::find_if(in.mem.begin(), in.mem.end(), [&] (const llvm::Value *mem_pointer) -> bool {
-                    return AA.alias(pointer, mem_pointer) == llvm::MustAlias;
+                    return AA.alias(pointer, mem_pointer) == llvm::AliasResult::MustAlias;
                 });
                 const bool controlled = (mem_it == in.mem.end());
                 llvm::errs() << *LI << " - ";

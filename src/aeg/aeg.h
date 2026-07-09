@@ -5,6 +5,7 @@
 #include <unordered_set>
 #include <sstream>
 #include <set>
+#include <map>
 
 #include <llvm/IR/Instruction.h>
 #include <llvm/Analysis/AliasAnalysis.h>
@@ -67,6 +68,12 @@ public:
     void simplify();
     
     void test(TransmitterOutputIt out);
+
+    // Phase 2: containment-as-detection engine.  Builds a model-free
+    // over-approximated concrete graph from this AEG and reports transmitters
+    // via the value-sensitive containment check instead of the SMT search.
+    // (Non-const: enumerating possible rf/rfx edges uses AEG::exists.)
+    void test_axtypes(TransmitterOutputIt out);
     
     std::string function_name() const;
     
@@ -290,7 +297,6 @@ private:
     llvm::AliasResult compute_alias(NodeRef a, NodeRef b) const;
     
     void add_alias_result(const ValueLoc& vl1, const ValueLoc& vl2, llvm::AliasResult res);
-    static bool compatible_types(const llvm::Type *P1, const llvm::Type *P2);
     static bool compatible_types_pointee(const llvm::Type *T1, const llvm::Type *T2);
     
     enum class AddressKind {

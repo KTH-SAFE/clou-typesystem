@@ -42,6 +42,11 @@ extern bool aggressive_filtering;
 extern unsigned file_timeout;
 extern bool use_attacker_control_analysis;
 
+// Export concrete witness graphs in cloupy JSON format (cloupy-graph-v1).
+// This is intentionally independent of `witness_executions` (DOT output), so
+// it can be enabled even in `--fast` mode.
+extern bool cloupy_json;
+
 struct OutputCFGs {
     bool unrolled, calls, expanded;
     

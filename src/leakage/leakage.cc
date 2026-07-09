@@ -1,4 +1,6 @@
 #include <fstream>
+#include <cctype>
+#include <iomanip>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <fcntl.h>
@@ -25,6 +27,9 @@
 #include "leakage/proto.h"
 #include "util/sem.h"
 #include "aeg/node.h"
+#include "cloupy_export.h"
+#include "axtypes/typecheck.h"
+#include "axtypes/clou_policy.h"
 
 extern Transmitters transmitters;
 
@@ -71,6 +76,105 @@ void AEG::leakage(z3::solver& solver, TransmitterOutputIt out) {
 
 
 namespace lkg {
+
+namespace {
+
+std::string sanitize_component(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '_' || c == '-' || c == '.') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('_');
+        }
+    }
+    if (out.empty()) {
+        out = "_";
+    }
+    return out;
+}
+
+void json_emit_string(std::ostream& os, const std::string& s) {
+    os << '"';
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': os << "\\\""; break;
+            case '\\': os << "\\\\"; break;
+            case '\b': os << "\\b"; break;
+            case '\f': os << "\\f"; break;
+            case '\n': os << "\\n"; break;
+            case '\r': os << "\\r"; break;
+            case '\t': os << "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    os << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+                       << static_cast<unsigned>(c) << std::dec;
+                } else {
+                    os << static_cast<char>(c);
+                }
+                break;
+        }
+    }
+    os << '"';
+}
+
+const char* cloupy_kind_for_node(const aeg::Node& node) {
+    if (node.inst->is_entry()) {
+        return "special";
+    }
+    if (node.inst->is_exit()) {
+        return "receiver";
+    }
+    switch (node.inst->kind()) {
+        case Inst::LOAD:  return "read";
+        case Inst::STORE: return "write";
+        default: break;
+    }
+    if (const llvm::Instruction* I = node.inst->get_inst()) {
+        if (llvm::isa<llvm::BranchInst>(I) || llvm::isa<llvm::SwitchInst>(I)) {
+            return "branch";
+        }
+    }
+    return "other";
+}
+
+const char* cloupy_exec_mode_for_node(const aeg::Node& node, const z3::eval& eval) {
+    // In Clou, `arch` models committed (architectural) execution; `trans` models
+    // speculative fetch/execution (tfo). Nodes that are in `trans` but not
+    // `arch` are transient-only.
+    if (eval(node.arch)) {
+        return "arch";
+    }
+    if (eval(node.trans)) {
+        return "spec";
+    }
+    // Shouldn't happen for nodes on a witness trace; fall back to arch.
+    return "arch";
+}
+
+bool cloupy_struct_unsafe_for_node(const aeg::Node& node, const z3::eval& eval) {
+    return (!eval(node.arch)) && (bool) eval(node.trans);
+}
+
+// Map Clou edge kinds to cloupy EdgeKind strings.
+std::optional<const char*> cloupy_edge_kind(aeg::Edge::Kind kind) {
+    switch (kind) {
+        case aeg::Edge::RF:  return "rf";
+        case aeg::Edge::RFX: return "rfx";
+        case aeg::Edge::DATA: return "data";
+        case aeg::Edge::ADDR:
+        case aeg::Edge::ADDR_GEP:
+            return "addr";
+        case aeg::Edge::CTRL: return "ctrl";
+        case aeg::Edge::PO:   return "po";
+        case aeg::Edge::TFO:  return "tfo";
+        default:
+            return std::nullopt;
+    }
+}
+
+} // namespace
 
 DetectorMain::DetectorMain(aeg::AEG& aeg, z3::solver& solver): aeg(aeg), solver(solver) {}
 
@@ -308,7 +412,6 @@ void DetectorJob::output_execution(const Leakage& leak) {
             ofs << ref << " " << taint << "\n";
         }
     }
-    
     // print short debug locations
     {
         std::stringstream ss;
@@ -370,6 +473,184 @@ void DetectorJob::output_execution(const Leakage& leak) {
         const aeg::Node& transmitter_node = aeg.lookup(leak.transmitter);
         transmitters.insert(transmitter_node.inst->get_inst());
     }
+
+    // Export the witness execution graph as cloupy JSON (cloupy-graph-v1).
+    // This is meant to be a DOT-free bridge: it is generated from Clou's
+    // internal AEG + satisfying model.
+    if (cloupy_json) {
+        const std::string fn = sanitize_component(aeg.function_name());
+
+        const std::string cloupy_dir = util::to_string(output_dir, "/cloupy/", fn);
+        if (::mkdir(cloupy_dir.c_str(), 0775) < 0 && errno != EEXIST) {
+            throw std::system_error(errno, std::generic_category(), "mkdir");
+        }
+
+        std::stringstream jss;
+        jss << cloupy_dir << "/" << name();
+        for (const NodeRef ref : leak.vec) {
+            jss << "-" << ref;
+        }
+        jss << ".json";
+
+        // Nodes: mirror AEG::output_execution (executed nodes only), but keep
+        // ENTRY/EXIT even if they end up being pruned by the model.
+        std::vector<NodeRef> nodes;
+        nodes.reserve(aeg.size());
+        for (const NodeRef ref : aeg.node_range()) {
+            const aeg::Node& node = aeg.lookup(ref);
+            if (node.is_special() || eval(node.exec())) {
+                nodes.push_back(ref);
+            }
+        }
+        std::sort(nodes.begin(), nodes.end());
+
+        NodeRefSet node_set;
+        node_set.reserve(nodes.size());
+        for (const NodeRef r : nodes) {
+            node_set.insert(r);
+        }
+
+        // Edges: explicit information-flow edges (ADDR/DATA/CTRL) + (optionally)
+        // ordering edges (PO/TFO), plus pseudo relations (RF/RFX).
+        using EdgeT = std::tuple<std::string, NodeRef, NodeRef>;
+        std::vector<EdgeT> edges;
+
+        const auto add_edge = [&] (aeg::Edge::Kind kind, NodeRef src, NodeRef dst) {
+            const auto mk = cloupy_edge_kind(kind);
+            if (!mk) {
+                return;
+            }
+            if (!node_set.contains(src) || !node_set.contains(dst)) {
+                return;
+            }
+            edges.emplace_back(std::string(*mk), src, dst);
+        };
+
+        // Explicit edges.
+        const aeg::Edge::Kind explicit_kinds[] = {
+            aeg::Edge::PO,
+            aeg::Edge::TFO,
+            aeg::Edge::ADDR,
+            aeg::Edge::ADDR_GEP,
+            aeg::Edge::DATA,
+            aeg::Edge::CTRL,
+        };
+
+        for (const auto kind : explicit_kinds) {
+            aeg.for_each_edge(kind, [&] (NodeRef src, NodeRef dst, const aeg::Edge& e) {
+                if (eval(e.exists)) {
+                    add_edge(kind, src, dst);
+                }
+            });
+        }
+
+        // Pseudo edges (RF/RFX): computed by enumerating executed nodes and
+        // evaluating the corresponding existence predicate under the model.
+        const aeg::Edge::Kind pseudo_kinds[] = {aeg::Edge::RF, aeg::Edge::RFX};
+        for (const auto kind : pseudo_kinds) {
+            for (const NodeRef src : nodes) {
+                if (!eval(aeg.exists_src(kind, src))) {
+                    continue;
+                }
+                for (const NodeRef dst : nodes) {
+                    if (!eval(aeg.exists_dst(kind, dst))) {
+                        continue;
+                    }
+                    if (eval(aeg.exists(kind, src, dst))) {
+                        add_edge(kind, src, dst);
+                    }
+                }
+            }
+        }
+
+        std::sort(edges.begin(), edges.end());
+        edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+
+        // -- Phase 1: value-sensitive type-checker diff harness ------------
+        // Run the containment (stability) checker on this same witness graph
+        // and log whether it agrees with the SMT engine's verdict, i.e. whether
+        // it independently flags the SMT-found transmitter's address as <L,H>.
+        {
+            axtypes::Graph tg;
+            for (const NodeRef ref : nodes) {
+                const aeg::Node& node = aeg.lookup(ref);
+                tg.add_event(static_cast<int>(ref),
+                             axtypes::kind_from_cloupy(cloupy_kind_for_node(node)),
+                             std::string(cloupy_exec_mode_for_node(node, eval)) == "spec",
+                             axtypes::PUBLIC, axtypes::PUBLIC,
+                             util::to_string(*node.inst),
+                             node.inst->is_exit());
+            }
+            for (const auto& [k, s, d] : edges) {
+                const int si = static_cast<int>(s), di = static_cast<int>(d);
+                if (k == "addr") tg.add(tg.addr, si, di);
+                else if (k == "data") tg.add(tg.data, si, di);
+                else if (k == "ctrl") tg.add(tg.ctrl, si, di);
+                else if (k == "rf") tg.add(tg.rf, si, di);
+                else if (k == "rfx") tg.add(tg.rfx, si, di);
+            }
+            axtypes::apply_clou_secret_policy(tg);
+            const auto cr = axtypes::check_containment(tg);
+            bool tx_flagged = false;
+            for (const auto& v : cr.violations)
+                if (v.obs_name == "AddrObs" && v.eid == static_cast<int>(leak.transmitter))
+                    tx_flagged = true;
+            llvm::errs() << "AXTYPES: " << (cr.ok ? "CONTAINED" : "LEAK")
+                         << " agree=" << ((!cr.ok && tx_flagged) ? "yes" : "no")
+                         << " smt_transmitter=" << leak.transmitter
+                         << " axtypes_flagged=" << cr.violations.size() << "\n";
+        }
+
+        // Emit JSON in cloupy-graph-v1 format.
+        std::ofstream jofs {jss.str()};
+        jofs << "{\n";
+        jofs << "  \"version\": \"cloupy-graph-v1\",\n";
+        jofs << "  \"events\": [\n";
+
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            const NodeRef ref = nodes[i];
+            const aeg::Node& node = aeg.lookup(ref);
+
+            std::string nm = util::to_string(*node.inst);
+            if (const llvm::Instruction* I = node.inst->get_inst()) {
+                const llvm::DebugLoc& DL = I->getDebugLoc();
+                if (DL) {
+                    nm += util::to_string(" @", DL.getLine(), ":", DL.getCol());
+                }
+            }
+
+            jofs << "    {\"id\": " << ref << ", \"name\": ";
+            json_emit_string(jofs, nm);
+            jofs << ", \"kind\": \"" << cloupy_kind_for_node(node) << "\"";
+            jofs << ", \"base\": \"L\"";
+            jofs << ", \"struct_unsafe\": " << (cloupy_struct_unsafe_for_node(node, eval) ? "true" : "false");
+            jofs << ", \"is_receiver\": " << (node.inst->is_exit() ? "true" : "false");
+            jofs << ", \"exec_mode\": \"" << cloupy_exec_mode_for_node(node, eval) << "\"";
+            jofs << ", \"guard\": null}";
+
+            if (i + 1 != nodes.size()) {
+                jofs << ",";
+            }
+            jofs << "\n";
+        }
+
+        jofs << "  ],\n";
+        jofs << "  \"edges\": [\n";
+
+        for (std::size_t i = 0; i < edges.size(); ++i) {
+            const auto& e = edges[i];
+            jofs << "    {\"kind\": ";
+            json_emit_string(jofs, std::get<0>(e));
+            jofs << ", \"src\": " << std::get<1>(e) << ", \"dst\": " << std::get<2>(e) << "}";
+            if (i + 1 != edges.size()) {
+                jofs << ",";
+            }
+            jofs << "\n";
+        }
+
+        jofs << "  ]\n";
+        jofs << "}\n";
+    }
     
     if (witness_executions) {
         aeg.output_execution(path, eval, flag_edges_);
@@ -377,6 +658,17 @@ void DetectorJob::output_execution(const Leakage& leak) {
     
     if (fast_mode) {
         throw next_transmitter {};
+    }
+    // Export to ClouPy JSON format
+    if (! output_dir.empty()) {
+        std::stringstream ss;
+        ss << output_dir << "/cloupy_graph";
+        for (NodeRef ref : leak.vec) {
+            ss << "_" << ref;
+        }
+        ss << ".json";
+	std::cerr << "DEBUG: Attempting to export ClouPy JSON to: " << ss.str() << "\n";
+        cloupy::export_graph_to_json(aeg, eval, ss.str(), exec_window);
     }
 }
 
@@ -988,13 +1280,13 @@ void DetectorJob::precompute_rf(NodeRef load) {
         
         if (aeg.lookup(ref).may_write()) {
             switch (aeg.compute_alias(load, ref)) {
-                case llvm::NoAlias:
+                case llvm::AliasResult::NoAlias:
 #if 0
                     break;
 #endif
                     
-                case llvm::MayAlias:
-                case llvm::MustAlias:
+                case llvm::AliasResult::MayAlias:
+                case llvm::AliasResult::MustAlias:
                     /* necessary condition: the two pointers must alias */
                     //out.emplace(ref, mems.at(load)[node.get_memory_address()] == ctx().int_val((unsigned) ref));
                     // out.emplace(ref, mem(load)[node.get_memory_address()] == ctx().int_val((unsigned) ref));

@@ -41,8 +41,8 @@ std::optional<int> getelementptr_const_offset(const llvm::GetElementPtrInst *GEP
             } else if (const llvm::ArrayType *AT = llvm::dyn_cast<llvm::ArrayType>(T)) {
                 T = AT->getElementType();
                 offset += layout.getTypeSizeInBits(T) * index;
-            } else if (const llvm::PointerType *PT = llvm::dyn_cast<llvm::PointerType>(T)) {
-                T = PT->getElementType();
+            } else if (llvm::isa<llvm::PointerType>(T)) {
+                T = GEP->getSourceElementType();
                 offset += layout.getTypeSizeInBits(T) * index;
             } else {
                 std::abort();
@@ -73,8 +73,8 @@ std::optional<int> getelementptr_min_offset(const llvm::GetElementPtrInst *GEP) 
             } else if (const llvm::ArrayType *AT = llvm::dyn_cast<llvm::ArrayType>(T)) {
                 T = AT->getElementType();
                 offset += DL.getTypeSizeInBits(T) * index;
-            } else if (const llvm::PointerType *PT = llvm::dyn_cast<llvm::PointerType>(T)) {
-                T = PT->getElementType();
+            } else if (llvm::isa<llvm::PointerType>(T)) {
+                T = GEP->getSourceElementType();
                 offset += DL.getTypeSizeInBits(T) * index;
             } else {
                 std::abort();
@@ -117,8 +117,8 @@ std::optional<int> getelementptr_max_offset(const llvm::GetElementPtrInst *GEP) 
             } else if (const llvm::ArrayType *AT = llvm::dyn_cast<llvm::ArrayType>(T)) {
                 T = AT->getElementType();
                 offset += DL.getTypeSizeInBits(T) * index;
-            } else if (const llvm::PointerType *PT = llvm::dyn_cast<llvm::PointerType>(T)) {
-                T = PT->getElementType();
+            } else if (llvm::isa<llvm::PointerType>(T)) {
+                T = GEP->getSourceElementType();
                 offset += DL.getTypeSizeInBits(T) * index;
             } else {
                 std::abort();
@@ -169,6 +169,20 @@ bool contains_struct(const llvm::Type *T) {
 }
 
 
+const llvm::Type *get_pointee_type(const llvm::Value *V) {
+    if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(V)) {
+        return AI->getAllocatedType();
+    } else if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(V)) {
+        return GEP->getResultElementType();
+    } else if (const auto *GV = llvm::dyn_cast<llvm::GlobalVariable>(V)) {
+        return GV->getValueType();
+    } else if (const auto *LI = llvm::dyn_cast<llvm::LoadInst>(V)) {
+        return LI->getType();
+    } else {
+        return nullptr;
+    }
+}
+
 bool pointer_is_read_only(const llvm::Value *P) {
     // TODO: To make this safer, we shouldn't even look at function calls (unfortunately).
     
@@ -182,7 +196,7 @@ bool pointer_is_read_only(const llvm::Value *P) {
                         }
                     } else if (const auto *CI = llvm::dyn_cast<llvm::CallInst>(I)) {
                         // don't care if P == CI->getCalledOperand()
-                        for (unsigned i = 0; i < CI->getNumArgOperands(); ++i) {
+                        for (unsigned i = 0; i < CI->arg_size(); ++i) {
                             const auto *A = CI->getArgOperand(i);
                             if (P == A && !CI->doesNotAccessMemory(i) && !CI->onlyReadsMemory(i)) {
                                 return false;

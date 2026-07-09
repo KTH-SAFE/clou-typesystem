@@ -1,7 +1,14 @@
 # Clou
 Clou is a static analysis tool for detecting and mitigating Spectre vulnerabilities in programs.
 Clou is implemented as a custom IR pass in LLVM.
-It takes a C source file as input, compiles it to LLVM IR using Clang 12, and analyzes each defined function one-by-one.
+It takes a C source file as input, compiles it to LLVM IR using Clang 18, and analyzes each defined function one-by-one.
+
+> **LLVM 18 port.** Clou originally targeted LLVM/Clang 12. It has been ported to
+> **LLVM/Clang 18**: the analysis pass is now a **new PassManager plugin** loaded
+> into clang with `-fpass-plugin=<path>/libclou.so` (the legacy
+> `-Xclang -load` / `PassManagerBuilder` mechanism was removed upstream). It also
+> builds against opaque pointers and the current libstdc++. Configure the build
+> with `-DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm`.
 Eventually, Clou outputs a list of transmitters and a set of consistent candidate executions that give witness to detected Spectre vulnerabilities.
 Clou is optiimzes to detect universal data transmitters, but it can identify other kinds of transmitters as well.
 
@@ -21,8 +28,23 @@ cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo ..
 make -j$(nproc)
 ```
 
-## Local system
-TODO
+## Local system (LLVM 18)
+On a system with LLVM/Clang 18 installed (e.g. Ubuntu: `apt install clang-18
+llvm-18-dev libz3-dev libprotobuf-dev protobuf-compiler libgoogle-perftools-dev
+libgdbm-dev libboost-dev`):
+```sh
+mkdir build && cd build
+CC=clang-18 CXX=clang++-18 cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm -DCMAKE_CXX_FLAGS="-fPIC" ..
+make -j$(nproc) clou mon
+```
+This produces `src/libclou.so` (the analysis pass plugin) and `src/mon` (the
+monitor used for large benchmarks). Run Clou on a C source file with:
+```sh
+LCM_ARGS="-o <output-dir> <clou-args>" \
+  clang-18 -g -fdeclspec -fpass-plugin=build/src/libclou.so \
+  -c -emit-llvm -S -o out.ll input.c
+```
 
 # Usage
 TODO

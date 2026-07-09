@@ -246,3 +246,8 @@ std::ostream& operator<<(std::ostream& os, const CFG::ID& id);
 
 llvm::raw_ostream& operator<<(llvm::raw_ostream& os, const CFG::Translations::Key& key);
 llvm::raw_ostream& operator<<(llvm::raw_ostream& os, const CFG::Translations::Value& value);
+
+// Ensure cfg::Node is a complete type for any translation unit that uses CFG
+// (e.g. instantiates std::vector<cfg::Node>). libstdc++ >= 14 requires the
+// element type to be complete at the point of vector member instantiation.
+#include "cfg/node.h"

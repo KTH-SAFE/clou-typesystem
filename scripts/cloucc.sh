@@ -1,3 +1,3 @@
 #!/bin/bash
 
-$CMD clang-12 "$@"
+$CMD clang-18 "$@"

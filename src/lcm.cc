@@ -5,17 +5,17 @@
 #include <unistd.h>
 #include <atomic>
 
-#include <llvm/Pass.h>
 #include <llvm/IR/Function.h>
 #include <llvm/Support/raw_ostream.h>
-#include <llvm/IR/LegacyPassManager.h>
-#include <llvm/Transforms/IPO/PassManagerBuilder.h>
+#include <llvm/IR/PassManager.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Passes/PassPlugin.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/CallGraph.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/ADT/SCCIterator.h>
-#include <llvm/Analysis/CallGraphSCCPass.h>
 
 #include "lcm.h"
 #include "config.h"
@@ -91,17 +91,8 @@ namespace {
   int register_timeout_handler_dummy = (register_timeout_handler(), 0);
 }
 
-struct LCMPass: public llvm::ModulePass {
-    static char ID;
-    
-    LCMPass(): llvm::ModulePass(ID) {}
-    
-    virtual void getAnalysisUsage(llvm::AnalysisUsage& AU) const override {
-        AU.addRequired<llvm::AAResultsWrapperPass>();
-        AU.addRequired<llvm::CallGraphWrapperPass>();
-        AU.addRequired<AttackerTaintPass>();
-    }
-    
+struct LCMPass: public llvm::PassInfoMixin<LCMPass> {
+
     AttackerTaintResultMap attacker_taint;
         
     std::unordered_set<const llvm::Function *> get_functions_list(const llvm::Module& M, llvm::CallGraph& CG) {
@@ -147,8 +138,11 @@ struct LCMPass: public llvm::ModulePass {
     }
     
     std::unordered_set<const llvm::Function *> functions_list;
-    
-    virtual bool runOnModule(llvm::Module& M) override {
+
+    llvm::PreservedAnalyses run(llvm::Module& M, llvm::ModuleAnalysisManager& MAM) {
+        llvm::FunctionAnalysisManager& FAM =
+            MAM.getResult<llvm::FunctionAnalysisManagerModuleProxy>(M).getManager();
+
         /* check if filename matches regex */
         bool match = false;
         if (file_regex.empty()) {
@@ -160,44 +154,46 @@ struct LCMPass: public llvm::ModulePass {
         }
         if (!match) {
             std::cerr << "skipping file " << M.getSourceFileName() << "\n";
-            return false;
+            return llvm::PreservedAnalyses::all();
         }
-        
-        llvm::CallGraph& CG = getAnalysis<llvm::CallGraphWrapperPass>().getCallGraph();
+
+        llvm::CallGraph CG(M);
 
         functions_list = get_functions_list(M, CG);
-      
+
         ::signal(SIGSEGV, SIG_DFL);
         ::signal(SIGABRT, SIG_DFL);
-        
+
         if (use_attacker_control_analysis) {
             for (llvm::Function& F : M) {
                 // TODO: Would be nice to parallelize this.
                 if (!F.isDeclaration() && functions_list.contains(&F)) {
-                    attacker_taint.emplace(&F, getAnalysis<AttackerTaintPass>(F).getResults());
+                    llvm::AAResults& AA = FAM.getResult<llvm::AAManager>(F);
+                    llvm::LoopInfo& LI = FAM.getResult<llvm::LoopAnalysis>(F);
+                    attacker_taint.emplace(&F, compute_attacker_taint(F, AA, LI));
                 }
             }
         }
-        
+
         for (llvm::scc_iterator<llvm::CallGraph *> scc_it = llvm::scc_begin(&CG);
              !scc_it.isAtEnd();
              ++scc_it) {
-            runOnSCC(*scc_it);
+            runOnSCC(*scc_it, FAM);
         }
-        
-        bool res = false;
+
+        bool changed = false;
         if (fence_insertion) {
-            res = insert_fences(transmitters);
+            changed = insert_fences(transmitters);
         }
-        
-        return res;
+
+        return changed ? llvm::PreservedAnalyses::none() : llvm::PreservedAnalyses::all();
     }
-    
-    void runOnSCC(const std::vector<llvm::CallGraphNode *>& scc) {
+
+    void runOnSCC(const std::vector<llvm::CallGraphNode *>& scc, llvm::FunctionAnalysisManager& FAM) {
         for (llvm::CallGraphNode *scc_node : scc) {
             if (llvm::Function *F = scc_node->getFunction()) {
                 if (!F->isDeclaration()) {
-                    llvm::AliasAnalysis AA = std::move(getAnalysis<llvm::AAResultsWrapperPass>(*F).getAAResults());
+                    llvm::AAResults& AA = FAM.getResult<llvm::AAManager>(*F);
                     open_log(F->getName().str());
                     timer = Timer(nullptr); // reset timer
                     runOnFunction(*F, AA, TransmitterOutputIt(transmitters, transmitters.end()));
@@ -381,8 +377,21 @@ struct LCMPass: public llvm::ModulePass {
             client.send_step("leakage", F.getName().str());
             llvm::errs() << "Testing...\n";
             Transmitters transmitters;
-            aeg.test(TransmitterOutputIt(transmitters, transmitters.end()));
+            // Phase 2: select the detection engine.  CLOU_AXTYPES_ENGINE=1 uses
+            // the static containment (value-sensitive typing) engine instead of
+            // the SMT non-interference search.
+            if (const char *e = ::getenv("CLOU_AXTYPES_ENGINE"); e && std::string(e) != "0") {
+                aeg.test_axtypes(TransmitterOutputIt(transmitters, transmitters.end()));
+            } else {
+                aeg.test(TransmitterOutputIt(transmitters, transmitters.end()));
+            }
             llvm::errs() << "done\n";
+            for (const llvm::Instruction *I : transmitters) {
+                llvm::errs() << "TRANSMITTER:";
+                const llvm::DebugLoc& dl = I->getDebugLoc();
+                if (dl) { llvm::errs() << " " << dl.getLine() << ":" << dl.getCol(); }
+                llvm::errs() << " " << *I << "\n";
+            }
             
             // find the first transmitter in topological order
             for (NodeRef ref : cfg_expanded.reverse_postorder()) {
@@ -454,26 +463,34 @@ struct LCMPass: public llvm::ModulePass {
     }
 };
 
-char LCMPass::ID = 0;
-
-// Automatically enable the pass.
-// http://adriansampson.net/blog/clangpass.html
+// New pass-manager plugin registration.
+//
+// The pass is auto-injected into clang's pipeline (including at -O0, which is
+// what Clou compiles with) via the PipelineStart extension point, and can also
+// be requested explicitly with `opt -passes=lcm`.
+//
+// Load into clang with: -fpass-plugin=/path/to/libclou.so
 namespace {
-void registerLCMPass(const llvm::PassManagerBuilder&, llvm::legacy::PassManagerBase& PM) {
-    PM.add(new LCMPass());
+llvm::PassPluginLibraryInfo getLCMPluginInfo() {
+    return {LLVM_PLUGIN_API_VERSION, "clou", LLVM_VERSION_STRING,
+        [] (llvm::PassBuilder& PB) {
+            PB.registerPipelineStartEPCallback(
+                [] (llvm::ModulePassManager& MPM, llvm::OptimizationLevel) {
+                    MPM.addPass(LCMPass());
+                });
+            PB.registerPipelineParsingCallback(
+                [] (llvm::StringRef name, llvm::ModulePassManager& MPM,
+                    llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) -> bool {
+                    if (name == "lcm") {
+                        MPM.addPass(LCMPass());
+                        return true;
+                    }
+                    return false;
+                });
+        }};
 }
-llvm::RegisterStandardPasses RegisterMyPass {
-    llvm::PassManagerBuilder::EP_EnabledOnOptLevel0,
-    registerLCMPass
-};
-llvm::RegisterStandardPasses RegisterMyPass0 {
-    llvm::PassManagerBuilder::EP_ModuleOptimizerEarly,
-    registerLCMPass
-};
+}
 
-llvm::RegisterPass<LCMPass> X {
-    "lcm", "LCM Pass"
-};
-
-
+extern "C" LLVM_ATTRIBUTE_WEAK llvm::PassPluginLibraryInfo llvmGetPassPluginInfo() {
+    return getLCMPluginInfo();
 }

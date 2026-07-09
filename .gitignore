@@ -29,3 +29,13 @@ bak/
 clou-out/
 *.old
 *.bak
+# build directories (out-of-tree)
+build-clean/
+build18/
+build*/
+
+# stray analysis output / backups
+*.orig
+/log
+scripts/log
+scripts/pht-v1-udt-out/
