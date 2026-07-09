@@ -158,35 +158,41 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
     // So the gate is on the byte-span of the address at cache-line granularity,
     // and it therefore *refuses* the masked-index leak.
     constexpr uint64_t CACHE_LINE = 64;
-    const auto discharge_known_bits = [&] (int eid, uint64_t& span_out) -> bool {
-        span_out = ~0ull;
+    const auto discharge_known_bits = [&] (int eid, uint64_t& maxoff_out) -> bool {
+        maxoff_out = ~0ull;
         const llvm::Instruction *I = lookup(static_cast<NodeRef>(eid)).inst->get_inst();
         if (!I) { return false; }
         const llvm::Value *ptr = nullptr;
-        llvm::Align align;
-        if (const auto *L = llvm::dyn_cast<llvm::LoadInst>(I)) { ptr = L->getPointerOperand(); align = L->getAlign(); }
-        else if (const auto *S = llvm::dyn_cast<llvm::StoreInst>(I)) { ptr = S->getPointerOperand(); align = S->getAlign(); }
+        if (const auto *L = llvm::dyn_cast<llvm::LoadInst>(I)) { ptr = L->getPointerOperand(); }
+        else if (const auto *S = llvm::dyn_cast<llvm::StoreInst>(I)) { ptr = S->getPointerOperand(); }
         if (!ptr) { return false; }
         const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr);
         if (!GEP) { return false; }
         const llvm::DataLayout& DL = I->getModule()->getDataLayout();
         const uint64_t stride = DL.getTypeAllocSize(GEP->getResultElementType());
-        uint64_t span = 0;
+        // Handle a single variable index (the array-access case); bail otherwise.
+        const llvm::Value *var_idx = nullptr;
+        bool all_const = true;
         for (const llvm::Value *idx : GEP->indices()) {
             if (llvm::isa<llvm::ConstantInt>(idx)) { continue; }
-            llvm::KnownBits kb = llvm::computeKnownBits(idx, DL);
-            const llvm::APInt hi = ~kb.Zero;          // largest value consistent with known bits
-            const llvm::APInt lo = kb.One;            // smallest
-            const llvm::APInt rng = hi - lo;
-            if (rng.getActiveBits() > 40) { return false; }   // unbounded -> bail
-            span += rng.getZExtValue() * stride;
+            all_const = false;
+            if (var_idx) { return false; }   // more than one variable index: bail
+            var_idx = idx;
         }
-        span_out = span;
-        if (span == 0) { return true; }                        // constant address: stable
-        // single cache line only if the varying window fits AND the access is
-        // line-aligned (so it cannot straddle a boundary).
-        if (span < CACHE_LINE && align.value() >= CACHE_LINE) { return true; }
-        return false;                                          // e.g. secret & 0xff -> REFUSE
+        if (all_const) { maxoff_out = 0; return true; }   // constant address: stable
+        llvm::KnownBits kb = llvm::computeKnownBits(var_idx, DL);
+        const llvm::APInt hi = ~kb.Zero;                  // largest value consistent with known bits
+        if (hi.getActiveBits() > 40) { return false; }    // unbounded -> bail
+        // Largest byte offset the address can reach past the base.
+        const uint64_t maxoff = (hi.getZExtValue() + 1) * stride;
+        maxoff_out = maxoff;
+        // Sound single-cache-line condition: the base pointer is line-aligned AND
+        // every reachable offset stays within that line, so all low-equivalent
+        // runs touch the SAME cache line -> AddrObs is stable.  (Confining the
+        // index to a public *range* alone is NOT sufficient: B[secret&0xff]*512
+        // has maxoff=131072 >> line and is correctly refused.)
+        const llvm::Align base_align = GEP->getPointerOperand()->getPointerAlignment(DL);
+        return base_align.value() >= CACHE_LINE && maxoff <= CACHE_LINE;
     };
 
     // manual allowlist (audited, trusted -- no proof).
@@ -209,17 +215,24 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
             db.add(v.obs_name, v.eid, "manual", loc_of(v.eid));
         }
     }
-    const auto cr = axtypes::check_containment(g, axtypes::make_refine(db));
+    auto cr = axtypes::check_containment(g, axtypes::make_refine(db));
 
-    // Section-VII soundness invariant: refinement may only REMOVE flags.  If any
-    // flagged observation appears after refinement that was absent before, a
-    // discharge procedure raised a type -- a rule-(1) violation.
+    // Section-VII soundness invariant: refinement may only REMOVE flags.  This
+    // is an ACTIVE guard (not a debug assert -- release builds define NDEBUG):
+    // if a discharge procedure ever raised a type, we discard the refined result
+    // and fall back to the unrefined one, so a buggy procedure can never cost
+    // soundness, only precision.
     {
         std::set<std::pair<std::string,int>> before;
         for (const auto& v : cr0.violations) { before.insert({v.obs_name, v.eid}); }
+        bool violated = false;
         for (const auto& v : cr.violations) {
-            assert(before.count({v.obs_name, v.eid}) &&
-                   "refinement added a flag: discharge procedure violated rule (1)");
+            if (!before.count({v.obs_name, v.eid})) { violated = true; break; }
+        }
+        if (violated) {
+            llvm::errs() << "AXTYPES-REFINE: WARNING: refinement added a flag "
+                            "(rule-1 violation); discarding refined result\n";
+            cr = cr0;   // fail safe: fall back to the sound, unrefined verdict
         }
     }
     if (!db.log().empty()) { db.dump(); }
