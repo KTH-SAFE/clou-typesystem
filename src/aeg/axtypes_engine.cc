@@ -14,6 +14,7 @@
 #include "aeg/edge.h"
 #include "inst.h"
 #include "util/llvm.h"
+#include "config.h"
 
 #include "axtypes/typecheck.h"
 #include "axtypes/clou_policy.h"
@@ -84,6 +85,15 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
     collect(Edge::DATA, g.data);
     collect(Edge::CTRL, g.ctrl);
 
+    // Track addr_gep edges separately (index -> access via getelementptr) for
+    // the universality filter (#3): Clou-pht only treats a transient access as
+    // a universal-data-transmitter source when its index is supplied through an
+    // addr_gep (array indexing), not a base pointer.
+    axtypes::Rel addr_gep;
+    for_each_edge(Edge::ADDR_GEP, [&] (NodeRef src, NodeRef dst, const Edge& e) {
+        if (possibly(e.exists)) { addr_gep.insert({static_cast<int>(src), static_cast<int>(dst)}); }
+    });
+
     // Value-carrying rf/rfx are pseudo edges (not stored explicitly).  Include
     // every possibly-present one so store-to-load forwarding (data.rf chains,
     // e.g. a spilled OOB value reloaded before use as an address) carries the
@@ -136,21 +146,44 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
     };
 
     // Confidentiality seeds for the Clou threat model, then containment.
-    // Default: attacker-control-gated (universality filter).  CLOU_AXTYPES_UNGATED=1
-    // uses the raw over-approximation (every transient array-read is secret).
+    // Default (universal-data-transmitter focus): seed a transient read <L,H>
+    // iff its index arrives via addr_gep from an attacker-controlled value --
+    // the array-indexing pattern an attacker can steer out of bounds (#1+#3).
+    // CLOU_AXTYPES_UNGATED=1 falls back to the raw over-approximation (every
+    // transient array-read is secret).
     if (const char *u = ::getenv("CLOU_AXTYPES_UNGATED"); u && std::string(u) != "0") {
         axtypes::apply_clou_secret_policy(g);
     } else {
-        axtypes::apply_clou_secret_policy_gated(g);
+        for (auto& [id, e] : g.events) { e.base = axtypes::PUBLIC; }
+        for (const auto& [idx, acc] : addr_gep) {
+            auto ae = g.events.find(acc);
+            auto ie = g.events.find(idx);
+            if (ae != g.events.end() && ie != g.events.end() &&
+                ae->second.kind == axtypes::Kind::Read && ae->second.transient &&
+                ie->second.attacker) {
+                ae->second.base = axtypes::LEAK;
+            }
+        }
     }
     const auto cr = axtypes::check_containment(g, refine);
 
-    // Each unstable observation is a transmitter: an unstable AddrObs is an
-    // address (data) transmitter; an unstable CtrlObs is a control-flow
-    // transmitter (its execution is guarded by a secret-dependent branch).
+    // Report transmitters matching the requested transmitter class (#1): Clou's
+    // data/address modes (--deps=...,addr[_gep]) report address transmitters;
+    // control modes (--deps=...,ctrl or spectre-v1 branch-predicate mode) report
+    // control-flow transmitters.  Emitting every CtrlObs unconditionally caused
+    // the control-transmitter blow-up (393 vs 18 on secretbox).
+    bool want_addr = custom_deps.empty();
+    bool want_ctrl = (spectre_v1_mode.mode == SpectreV1Mode::BRANCH_PREDICATE);
+    for (const auto& [kind, mode] : custom_deps) {
+        if (kind == Edge::ADDR || kind == Edge::ADDR_GEP) { want_addr = true; }
+        if (kind == Edge::CTRL) { want_ctrl = true; }
+    }
+
     unsigned n_addr = 0, n_ctrl = 0;
     for (const auto& v : cr.violations) {
-        if (v.obs_name == "AddrObs") { ++n_addr; } else { ++n_ctrl; }
+        const bool is_addr = (v.obs_name == "AddrObs");
+        if (is_addr ? !want_addr : !want_ctrl) { continue; }
+        if (is_addr) { ++n_addr; } else { ++n_ctrl; }
         const Node& node = lookup(static_cast<NodeRef>(v.eid));
         if (const llvm::Instruction *I = node.inst->get_inst()) {
             *out++ = I;

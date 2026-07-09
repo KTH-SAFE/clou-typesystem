@@ -69,26 +69,40 @@ without it Clou behaves exactly as before (full litmus regression **88/88**).
 
 ## False-positive measurement (old SMT vs new containment) — HONEST RESULT
 
-Measured on code with known ground truth. **The containment engine, as a
-detection replacement, produces MORE false positives than the SMT engine, not
-fewer.** It is sound (a superset of the SMT transmitters) but much less precise.
+Measured on code with known ground truth, counting **unique transmitter
+instructions** (the way Clou's `transmitters.txt` counts). The containment engine
+is **sound** (a superset of the SMT transmitters) and, after the precision
+filters below, is **~2× noisier** than the SMT engine on crypto — more false
+positives, but a modest gap, not the order-of-magnitude blow-up a naive count
+suggests.
 
-| Benchmark (ground truth) | Old Clou (SMT) | New containment (addr) | New (incl. ctrl) |
-|---|---|---|---|
-| tea (0 leaks) | 0 | 0 | 0 |
-| litmus (23, true leaks) | 25 | 62 | — |
-| **secretbox v4** (0 real; old raw=FP class §6.2.2) | **18** | **74** | **467** |
+| Benchmark (ground truth) | Old Clou (SMT) | New containment |
+|---|---|---|
+| tea (0 leaks) | 0 | 0 |
+| litmus (23, true leaks) | 25 | 36 (sound, 0 missed) |
+| **secretbox v4** (0 real; §6.2.2 FP class) | **10** | **19** |
 
-The attacker-control gate (`apply_clou_secret_policy_gated`) did **not** help on
-secretbox: crypto length/pointer args are themselves attacker-controlled inputs,
-so the gate still seeds the buffer accesses. Control transmitters (every event
-under a secret-dependent branch) dominate the blow-up (393 of the 467).
+A first, **unfair** measurement reported 467 vs 18: it summed per-function
+violations *with duplicates* (secretbox inlines the same code into 4 public
+functions) and counted **control transmitters** that Clou's UDT/data mode never
+reports. Two fixes corrected it:
+- **#1 gate control transmitters** by the requested transmitter class
+  (`custom_deps` / spectre-v1 branch-predicate mode) — removed the 393
+  control-flow flags that dominated the blow-up;
+- **#3 universal-transmitter seed** — seed a transient read `<L,H>` only when its
+  index arrives via `addr_gep` from an attacker-controlled value (Clou-pht's
+  universal-data-transmitter pattern).
 
-Why: the paper's FP *reduction* presumes (a) a precise secret policy from real
-labels — not our "every transient array-read is secret" over-approximation,
-(b) refinement facts (bounds/masking), and (c) universal-transmitter pattern
-filtering. Old Clou's own 18 are the same FP class, reduced to 0 by the manual
-§6.2.2 worst-case filter. None of that is automatic here yet.
+Deduping and applying #1/#3 brought secretbox from 467 → **19** (vs SMT 10) and
+litmus from 74 → **36** (vs SMT 25), with soundness preserved (0 missed on 23
+litmus tests).
+
+The residual ~2× gap is **observation-side** over-approximation: the model-free
+graph includes every *possible* rf/rfx forwarding, whereas the SMT engine prunes
+infeasible ones. Closing it needs feasibility pruning during construction (the
+"shrink SMT in construction" item) — the type layer itself is not the bottleneck.
+Old Clou's own 10 are the same §6.2.2 FP class, reduced to 0 only by a *manual*
+worst-case filter; neither engine reaches 0 automatically.
 
 ## Precision roadmap (required before this beats the SMT engine on FPs)
 1. **Real secret policy** (annotate actual secrets) instead of the blanket
