@@ -195,6 +195,48 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
         return base_align.value() >= CACHE_LINE && maxoff <= CACHE_LINE;
     };
 
+    // discharge procedure: tfo-based SLH.  Speculative Load Hardening masks a
+    // value with the misprediction predicate msf (= 0 on transient paths), so
+    // the hardened address collapses to a constant *while speculating*.  msf is
+    // dynamic, so static known-bits cannot see it; instead this recognizes the
+    // hardening marker the SLH transform emits (a call to __clou_slh*, the
+    // marker analogue of the paper's speculation_mask(b)) in the transmitter's
+    // address slice, AND gates on the transmitter being transient -- the tfo
+    // structure that makes SLH's guarantee applicable.  This lowers only the
+    // target component of only the transient transmitter (the pair-type
+    // asymmetry).  It is a *contract fact*: soundness rests on the marker
+    // faithfully denoting SLH hardening, exactly as phi_slh is supplied in the
+    // paper; every such discharge is recorded in the audit log.
+    const auto uses_slh_marker = [] (const llvm::Value *root) -> bool {
+        std::vector<const llvm::Value *> work{root};
+        std::unordered_set<const llvm::Value *> seen;
+        int budget = 256;
+        while (!work.empty() && budget-- > 0) {
+            const llvm::Value *v = work.back(); work.pop_back();
+            if (!seen.insert(v).second) { continue; }
+            if (const auto *CI = llvm::dyn_cast<llvm::CallInst>(v)) {
+                if (const llvm::Function *F = CI->getCalledFunction()) {
+                    if (F->getName().starts_with("__clou_slh")) { return true; }
+                }
+            }
+            if (const auto *U = llvm::dyn_cast<llvm::User>(v)) {
+                for (const llvm::Value *op : U->operands()) { work.push_back(op); }
+            }
+        }
+        return false;
+    };
+    const auto discharge_slh = [&] (int eid) -> bool {
+        const Node& node = lookup(static_cast<NodeRef>(eid));
+        if (!possibly(node.trans)) { return false; }   // SLH masking is transient-only
+        const llvm::Instruction *I = node.inst->get_inst();
+        if (!I) { return false; }
+        const llvm::Value *ptr = nullptr;
+        if (const auto *L = llvm::dyn_cast<llvm::LoadInst>(I)) { ptr = L->getPointerOperand(); }
+        else if (const auto *S = llvm::dyn_cast<llvm::StoreInst>(I)) { ptr = S->getPointerOperand(); }
+        if (!ptr) { return false; }
+        return uses_slh_marker(ptr);
+    };
+
     // manual allowlist (audited, trusted -- no proof).
     std::unordered_set<std::string> ct_safe_locs;
     if (const char *env = ::getenv("CLOU_CT_SAFE")) {
@@ -211,6 +253,8 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
         uint64_t span = 0;
         if (discharge_known_bits(v.eid, span)) {
             db.add(v.obs_name, v.eid, "known-bits", loc_of(v.eid));
+        } else if (discharge_slh(v.eid)) {
+            db.add(v.obs_name, v.eid, "slh", loc_of(v.eid));
         } else if (ct_safe_locs.count(loc_of(v.eid))) {
             db.add(v.obs_name, v.eid, "manual", loc_of(v.eid));
         }

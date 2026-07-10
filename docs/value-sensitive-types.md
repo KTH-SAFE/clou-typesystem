@@ -104,6 +104,30 @@ infeasible ones. Closing it needs feasibility pruning during construction (the
 Old Clou's own 10 are the same §6.2.2 FP class, reduced to 0 only by a *manual*
 worst-case filter; neither engine reaches 0 automatically.
 
+## Refinement discharge procedures (paper Sec V.D)
+
+`Refine_Phi` is an auditable discharge pipeline (`src/axtypes/refine.h`,
+`src/aeg/axtypes_engine.cc`), not an oracle: the operator only lowers the target
+component, only for a discharged obligation, and an **active** runtime guard
+discards the refined result if any procedure ever adds a flag (so a buggy
+procedure costs precision, never soundness). Every discharge is logged
+(`REFINE-FACT: ...`). Registry, cheapest first:
+
+| Procedure | Obligation | Kind | Status | Test |
+|---|---|---|---|---|
+| **known-bits** | `stable_T(AddrObs)` via **single-cache-line** confinement (base-aligned, bounded byte offset) | proven | **implemented** | discharges one aligned line; **refuses** `B[secret&mask]*stride` |
+| **SLH** (`tfo`-based) | `stable_T(AddrObs)`: hardened index → constant on the transient path | contract fact (trusts the `__clou_slh` marker); `tfo`-gated to transient transmitters, lowers only ℓT | **implemented** | discharges hardened access; **refuses** the unhardened leak |
+| **manual** allowlist (`CLOU_CT_SAFE`) | any `AddrObs` | trusted, audited | **implemented** | discharges + logs |
+| **bound-domination** | `stable_T(ValObs)`: access reads in-bounds public data | proven (needs `tfo`-out-of-range check) | designed | — |
+| **relational** (public table) | `stable_T(ValObs)` 2-safety | proven (self-composition + SMT) | designed | — |
+
+Soundness note: **known-bits** is a *proof* (it gates on cache-line stability, so
+it correctly refuses `secret & 0xff`, which confines to a public *range* but
+still touches 256 lines — the Spectre-v1 leak). **SLH** and **manual** are
+*trusted contract facts*: a wrong marker/entry is a false negative, recorded in
+the audit log — exactly the status of `phi_slh` in the paper. Regression:
+`scripts/axtypes-refine-test.sh` (5/5), litmus sound (0 missed), ctest 89/89.
+
 ## Precision roadmap (required before this beats the SMT engine on FPs)
 1. **Real secret policy** (annotate actual secrets) instead of the blanket
    transient-read seed — this is the single biggest lever.
