@@ -147,6 +147,19 @@ precision:
   an opt-in precision heuristic (`CLOU_AXTYPES_ALIAS_PRUNE`), OFF by default; the
   sound default keeps every possible edge. Cost: litmus FP 36 -> 53 (still sound).
 
+### Can the lost precision be recovered soundly? (SMT-feasibility pruning)
+`CLOU_AXTYPES_SMT_PRUNE=1` replaces the alias heuristic with a *sound* per-edge
+check: an `rf/rfx` edge is dropped only if the AEG constraints prove
+`exists(kind,src,dst)` UNSAT, so no realizable edge is ever dropped
+(graph-completeness still passes with it on). **Finding: it recovers no litmus
+precision (53 -> 53).** The `NoAlias` `rf/rfx` edges the alias heuristic dropped
+are all *satisfiable*, so a sound check keeps them — i.e. **the precision the
+alias heuristic bought was unsound** (it dropped feasible edges). It also costs
+~3x runtime (re-introducing the solver it was meant to avoid). Conclusion: the
+sound over-approximation's extra FPs are not edge-infeasibility artifacts; the
+real precision lever is at the *type* level (a discriminating secret policy,
+refinement), not edge pruning.
+
 ## Precision roadmap (required before this beats the SMT engine on FPs)
 1. **Real secret policy** (annotate actual secrets) instead of the blanket
    transient-read seed — this is the single biggest lever.

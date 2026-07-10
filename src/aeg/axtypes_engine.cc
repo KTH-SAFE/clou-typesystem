@@ -27,6 +27,7 @@
 #include "axtypes/refine.h"
 
 #include <fstream>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <unordered_set>
@@ -109,24 +110,61 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
         const char *p = ::getenv("CLOU_AXTYPES_ALIAS_PRUNE");
         return p && std::string(p) != "0";
     }();
+    const bool smt_prune = [] {
+        const char *p = ::getenv("CLOU_AXTYPES_SMT_PRUNE");
+        return p && std::string(p) != "0";
+    }();
+
+    // Optional SMT-feasibility solver (sound precision recovery, OFF by
+    // default).  An rf/rfx edge is dropped only if the AEG constraints prove
+    // exists(kind,src,dst) UNSAT -- so every edge realizable in a concrete
+    // execution (hence every witness edge) is kept, unlike the alias heuristic.
+    // Replicates the DetectorJob's constraint set over the whole function.
+    std::optional<z3::solver> feas;
+    if (smt_prune) {
+        feas.emplace(make_solver());
+        NodeRefSet all;
+        for (const NodeRef ref : node_range()) { all.insert(ref); }
+        const AssertFunc add = [&] (const z3::expr& e, const std::string&) { feas->add(e); };
+        constrain_arch(all, add);
+        constrain_exec(all, add);
+        constrain_tfo(all, add);
+        constrain_comx(all, add);
+        constrain_aliases(all, add);
+        for_each_edge([&] (NodeRef, NodeRef, const Edge& e) { e.constraints.add_to(add); });
+        constraints.add_to(add);
+    }
+
     for (const Edge::Kind kind : {Edge::RF, Edge::RFX}) {
         axtypes::Rel& rel = (kind == Edge::RF) ? g.rf : g.rfx;
         for (const NodeRef src : refs) {
             if (!possibly(exists_src(kind, src))) { continue; }
             for (const NodeRef dst : refs) {
                 if (!possibly(exists_dst(kind, dst))) { continue; }
-                // Optional alias pruning (precision heuristic, OFF by default).
-                // It is UNSOUND for over-approximation: Clou's compute_alias can
-                // report NoAlias where the SMT model still admits an rf/rfx edge
-                // (e.g. a load through a pointer parameter that may point at a
-                // distinct stack slot, or transient aliasing which Clou assumes
-                // alias analysis does not govern -- ISCA sec 5.2).  The
-                // graph-completeness test (scripts/soundness/graph_complete.py)
-                // found it drops feasible witness edges, so it is gated behind an
-                // opt-in knob; the sound default keeps every possible edge.
-                if (alias_prune &&
-                    compute_alias(src, dst) == llvm::AliasResult::NoAlias) { continue; }
-                if (possibly(exists(kind, src, dst))) {
+                const z3::expr ex = exists(kind, src, dst);
+                if (!possibly(ex)) { continue; }
+                // Prune only pairs the alias analysis calls NoAlias -- and even
+                // then only soundly:
+                //  * alias_prune (opt-in, UNSOUND fast heuristic): drop them.
+                //    compute_alias can report NoAlias where the SMT model still
+                //    admits the edge (pointer parameters; transient aliasing
+                //    which alias analysis does not govern, ISCA sec 5.2), so the
+                //    graph-completeness test rejects this by default.
+                //  * smt_prune (opt-in, SOUND): drop only if the AEG constraints
+                //    prove the edge infeasible (UNSAT) -- recovers precision
+                //    without dropping any realizable edge.
+                //  * default: keep every possible edge (fully sound/complete).
+                if (compute_alias(src, dst) == llvm::AliasResult::NoAlias) {
+                    if (alias_prune) { continue; }
+                    if (smt_prune) {
+                        feas->push();
+                        feas->add(ex);
+                        const z3::check_result r = feas->check();
+                        feas->pop();
+                        if (r == z3::unsat) { continue; }
+                    }
+                }
+                {
                     g.add(rel, static_cast<int>(src), static_cast<int>(dst));
                 }
             }
