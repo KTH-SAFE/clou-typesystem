@@ -135,25 +135,51 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
         constraints.add_to(add);
     }
 
+    // Scalability: the naive enumeration is O(n^3) -- n^2 candidate pairs, and
+    // exists(rf/rfx) itself is O(n) (rf_exists walks all prior writes to build a
+    // memory array; rfx_exists scans all nodes for intervening writes).  On real
+    // crypto (e.g. a fully-unrolled Salsa20 core is ~2000 nodes) this is the
+    // bottleneck.  Two mitigations below, both preserving the sound edge set:
+    //   (1) hoist the single-endpoint existence guards out of the inner loop, so
+    //       they are evaluated O(n) times, not O(n^2)  [EXACT, always on];
+    //   (2) alias pruning for architectural rf (OPT-IN, off by default): the
+    //       graph-completeness test shows it is UNSOUND even for rf -- Clou's
+    //       memory model admits aliasing (store-to-load forwarding across
+    //       pointers) that compute_alias rules out, so it drops witness rf edges
+    //       (e.g. stl1.c).  Kept only as an opt-in A/B knob, never on by default.
+    const bool rf_alias_prune = [] {
+        const char *p = ::getenv("CLOU_AXTYPES_RF_ALIAS_PRUNE");
+        return p && std::string(p) != "0";       // OFF by default (unsound)
+    }();
     for (const Edge::Kind kind : {Edge::RF, Edge::RFX}) {
         axtypes::Rel& rel = (kind == Edge::RF) ? g.rf : g.rfx;
-        for (const NodeRef src : refs) {
-            if (!possibly(exists_src(kind, src))) { continue; }
-            for (const NodeRef dst : refs) {
-                if (!possibly(exists_dst(kind, dst))) { continue; }
+
+        // (1) Precompute the source/sink candidate sets once.  exists_src and
+        // exists_dst each depend on one endpoint, so evaluating them per
+        // (src,dst) pair repeated their O(n) Z3 simplifications n times over.
+        std::vector<NodeRef> srcs, dsts;
+        for (const NodeRef ref : refs) {
+            if (possibly(exists_src(kind, ref))) { srcs.push_back(ref); }
+            if (possibly(exists_dst(kind, ref))) { dsts.push_back(ref); }
+        }
+
+        for (const NodeRef src : srcs) {
+            const bool src_special = lookup(src).is_special();
+            for (const NodeRef dst : dsts) {
+                // (2) Opt-in alias pruning, architectural rf ONLY (off by
+                // default -- unsound in Clou's model, see comment above; the
+                // graph-completeness test rejects it).  Never applied to rfx.
+                if (kind == Edge::RF && rf_alias_prune &&
+                    !src_special && !lookup(dst).is_special() &&
+                    compute_alias(src, dst) == llvm::AliasResult::NoAlias) {
+                    continue;
+                }
                 const z3::expr ex = exists(kind, src, dst);
                 if (!possibly(ex)) { continue; }
-                // Prune only pairs the alias analysis calls NoAlias -- and even
-                // then only soundly:
-                //  * alias_prune (opt-in, UNSOUND fast heuristic): drop them.
-                //    compute_alias can report NoAlias where the SMT model still
-                //    admits the edge (pointer parameters; transient aliasing
-                //    which alias analysis does not govern, ISCA sec 5.2), so the
-                //    graph-completeness test rejects this by default.
-                //  * smt_prune (opt-in, SOUND): drop only if the AEG constraints
-                //    prove the edge infeasible (UNSAT) -- recovers precision
-                //    without dropping any realizable edge.
-                //  * default: keep every possible edge (fully sound/complete).
+                // Legacy opt-in heuristics (kept for A/B study; the sound rf
+                // prune above subsumes their sound part for the rf relation):
+                //  * alias_prune (UNSOUND, off): drops NoAlias rfx edges too.
+                //  * smt_prune (SOUND, off): drops only AEG-infeasible edges.
                 if (compute_alias(src, dst) == llvm::AliasResult::NoAlias) {
                     if (alias_prune) { continue; }
                     if (smt_prune) {
@@ -164,9 +190,7 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
                         if (r == z3::unsat) { continue; }
                     }
                 }
-                {
-                    g.add(rel, static_cast<int>(src), static_cast<int>(dst));
-                }
+                g.add(rel, static_cast<int>(src), static_cast<int>(dst));
             }
         }
     }
