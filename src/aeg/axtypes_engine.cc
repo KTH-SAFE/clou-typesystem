@@ -135,21 +135,37 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
         constraints.add_to(add);
     }
 
-    // Scalability: the naive enumeration is O(n^3) -- n^2 candidate pairs, and
-    // exists(rf/rfx) itself is O(n) (rf_exists walks all prior writes to build a
-    // memory array; rfx_exists scans all nodes for intervening writes).  On real
-    // crypto (e.g. a fully-unrolled Salsa20 core is ~2000 nodes) this is the
-    // bottleneck.  Two mitigations below, both preserving the sound edge set:
-    //   (1) hoist the single-endpoint existence guards out of the inner loop, so
-    //       they are evaluated O(n) times, not O(n^2)  [EXACT, always on];
-    //   (2) alias pruning for architectural rf (OPT-IN, off by default): the
-    //       graph-completeness test shows it is UNSOUND even for rf -- Clou's
-    //       memory model admits aliasing (store-to-load forwarding across
-    //       pointers) that compute_alias rules out, so it drops witness rf edges
-    //       (e.g. stl1.c).  Kept only as an opt-in A/B knob, never on by default.
+    // Scalability.  The naive enumeration is O(n^3): n^2 candidate pairs, and
+    // exists(rf/rfx) is itself O(n) -- rf_exists walks all prior writes to build
+    // the "src is the last writer" memory array; rfx_exists scans all nodes for an
+    // "intervening" xstate write.  Fully-unrolled crypto (a Salsa20 core is ~2000
+    // nodes) makes this intractable.  Three points below:
+    //
+    //   (1) EXACT hoist: precompute the single-endpoint source/sink candidate
+    //       sets once, instead of re-evaluating exists_dst per (src,dst) pair.
+    //
+    //   (2) SOUND over-approximation (default): the containment engine only needs
+    //       an over-approximate graph.  The O(n) inner walks compute a
+    //       *refinement* -- rf's "last writer", rfx's "no intervening write" --
+    //       that can only ever REMOVE edges (exists = precond && refinement).
+    //       Dropping it and building edges from the O(1) precondition alone
+    //       (same location + correct access order) yields a sound SUPERSET: by
+    //       Prop. 1 monotonicity, extra value-flow edges only raise observation
+    //       types, never hide a leak.  This makes construction O(n^2).  Special
+    //       (entry/exit) node pairs keep bespoke exists() handling (O(1) of them).
+    //       The exact O(n^3) path is available via CLOU_AXTYPES_EXACT_COM for
+    //       precision studies on small functions.
+    //
+    //   (3) OPT-IN alias prune (off): UNSOUND even for rf -- Clou's memory model
+    //       admits aliasing (store-to-load forwarding) that compute_alias rules
+    //       out, so it drops witness rf edges (stl1.c).  A/B knob only.
     const bool rf_alias_prune = [] {
         const char *p = ::getenv("CLOU_AXTYPES_RF_ALIAS_PRUNE");
         return p && std::string(p) != "0";       // OFF by default (unsound)
+    }();
+    const bool exact_com = [] {
+        const char *p = ::getenv("CLOU_AXTYPES_EXACT_COM");
+        return p && std::string(p) != "0";       // OFF by default (use O(n^2) over-approx)
     }();
     for (const Edge::Kind kind : {Edge::RF, Edge::RFX}) {
         axtypes::Rel& rel = (kind == Edge::RF) ? g.rf : g.rfx;
@@ -174,7 +190,19 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
                     compute_alias(src, dst) == llvm::AliasResult::NoAlias) {
                     continue;
                 }
-                const z3::expr ex = exists(kind, src, dst);
+                // Edge existence: exact O(n) exists() only for special-node
+                // pairs (bespoke handling; O(1) of them) or when EXACT_COM is
+                // requested; otherwise the O(1) sound-superset precondition.
+                z3::expr ex = context.FALSE;
+                if (exact_com || src_special || lookup(dst).is_special()) {
+                    ex = exists(kind, src, dst);
+                } else if (kind == Edge::RF) {
+                    ex = com_exists_precond(src, dst, WRITE, READ);
+                } else {  // RFX
+                    const z3::expr pc = comx_exists_precond(src, dst, XSWRITE, XSREAD);
+                    ex = pc.is_false() ? context.FALSE
+                                       : (pc && Node::xsaccess_order_less(*this)(src, dst));
+                }
                 if (!possibly(ex)) { continue; }
                 // Legacy opt-in heuristics (kept for A/B study; the sound rf
                 // prune above subsumes their sound part for the rf relation):
