@@ -39,3 +39,7 @@ build*/
 /log
 scripts/log
 scripts/pht-v1-udt-out/
+
+# python bytecode
+__pycache__/
+*.pyc
