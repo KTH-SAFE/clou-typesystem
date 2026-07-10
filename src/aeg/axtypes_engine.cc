@@ -26,7 +26,9 @@
 
 #include "axtypes/refine.h"
 
+#include <fstream>
 #include <set>
+#include <sstream>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -103,22 +105,44 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
     // every possibly-present one so store-to-load forwarding (data.rf chains,
     // e.g. a spilled OOB value reloaded before use as an address) carries the
     // confidentiality seed.  Pruned by exists_src/exists_dst as in the export.
+    const bool alias_prune = [] {
+        const char *p = ::getenv("CLOU_AXTYPES_ALIAS_PRUNE");
+        return p && std::string(p) != "0";
+    }();
     for (const Edge::Kind kind : {Edge::RF, Edge::RFX}) {
         axtypes::Rel& rel = (kind == Edge::RF) ? g.rf : g.rfx;
         for (const NodeRef src : refs) {
             if (!possibly(exists_src(kind, src))) { continue; }
             for (const NodeRef dst : refs) {
                 if (!possibly(exists_dst(kind, dst))) { continue; }
-                // Prune by alias: a read can only source from a same-address
-                // write.  Dropping definitely-non-aliasing pairs removes the
-                // spurious cross-array rf edges that otherwise over-approximate
-                // wildly, while keeping same-slot spill forwarding (MustAlias).
-                if (compute_alias(src, dst) == llvm::AliasResult::NoAlias) { continue; }
+                // Optional alias pruning (precision heuristic, OFF by default).
+                // It is UNSOUND for over-approximation: Clou's compute_alias can
+                // report NoAlias where the SMT model still admits an rf/rfx edge
+                // (e.g. a load through a pointer parameter that may point at a
+                // distinct stack slot, or transient aliasing which Clou assumes
+                // alias analysis does not govern -- ISCA sec 5.2).  The
+                // graph-completeness test (scripts/soundness/graph_complete.py)
+                // found it drops feasible witness edges, so it is gated behind an
+                // opt-in knob; the sound default keeps every possible edge.
+                if (alias_prune &&
+                    compute_alias(src, dst) == llvm::AliasResult::NoAlias) { continue; }
                 if (possibly(exists(kind, src, dst))) {
                     g.add(rel, static_cast<int>(src), static_cast<int>(dst));
                 }
             }
         }
+    }
+
+    // Graph-completeness harness hook: dump the over-approximated value/
+    // observation edges so a test can confirm every concrete SMT-witness edge is
+    // present here (a missing edge would be a missed value flow -> missed leak).
+    if (const char *dd = ::getenv("CLOU_AXTYPES_DUMP_GRAPH")) {
+        std::ofstream ofs(std::string(dd) + "/" + function_name() + ".overapprox");
+        const auto dump = [&] (const char *k, const axtypes::Rel& r) {
+            for (const auto& [s, d] : r) { ofs << k << " " << s << " " << d << "\n"; }
+        };
+        dump("addr", g.addr); dump("data", g.data); dump("ctrl", g.ctrl);
+        dump("rf", g.rf); dump("rfx", g.rfx);
     }
 
     // Confidentiality seeds for the Clou threat model.

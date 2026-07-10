@@ -79,7 +79,7 @@ suggests.
 | Benchmark (ground truth) | Old Clou (SMT) | New containment |
 |---|---|---|
 | tea (0 leaks) | 0 | 0 |
-| litmus (23, true leaks) | 25 | 36 (sound, 0 missed) |
+| litmus (23, true leaks) | 25 | 53 (sound, 0 missed) |
 | **secretbox v4** (0 real; §6.2.2 FP class) | **10** | **19** |
 
 A first, **unfair** measurement reported 467 vs 18: it summed per-function
@@ -127,6 +127,25 @@ still touches 256 lines — the Spectre-v1 leak). **SLH** and **manual** are
 *trusted contract facts*: a wrong marker/entry is a false negative, recorded in
 the audit log — exactly the status of `phi_slh` in the paper. Regression:
 `scripts/axtypes-refine-test.sh` (5/5), litmus sound (0 missed), ctest 89/89.
+
+## Soundness test suite (`scripts/soundness/`)
+
+Soundness = **no missed leaks** (`flagged ⊇ real leaks`), tested separately from
+precision:
+- **`metamorphic.py`** — leak-preserving transforms of the v1/v4 gadgets must all
+  stay flagged (25 v1 + 3 v4 variants). *Found* a pre-existing Clou gap: gadgets
+  guarded by a `switch` are missed by both engines (Clou models only
+  conditional-branch speculation); recorded as a documented known-gap.
+- **`difffuzz.py`** — random Spectre-shaped functions; assert
+  `transmitters(containment) ⊇ transmitters(SMT)` per function, delta-minimizing
+  any violation. 650 functions / 4 seeds: 0 violations.
+- **`graph_complete.py`** — every edge in an SMT witness must be in the
+  over-approximated graph. *Found* a real soundness bug I had introduced: the
+  alias-based `rf/rfx` pruning dropped feasible edges (Clou's `compute_alias`
+  reports `NoAlias` where the SMT model still admits the edge — pointer
+  parameters, transient aliasing per ISCA sec 5.2). **Fix:** alias pruning is now
+  an opt-in precision heuristic (`CLOU_AXTYPES_ALIAS_PRUNE`), OFF by default; the
+  sound default keeps every possible edge. Cost: litmus FP 36 -> 53 (still sound).
 
 ## Precision roadmap (required before this beats the SMT engine on FPs)
 1. **Real secret policy** (annotate actual secrets) instead of the blanket
