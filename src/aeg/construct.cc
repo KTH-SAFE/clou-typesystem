@@ -863,7 +863,11 @@ void AEG::construct_ctrl() {
     for (const NodeRef br_ref : node_range()) {
         const auto br_blk = bcfg.ref2block.at(br_ref);
         const auto& br_node = lookup(br_ref);
-        if (const auto *BI = llvm::dyn_cast_or_null<llvm::BranchInst>(br_node.inst->get_inst())) {
+        const llvm::Instruction *BT = br_node.inst->get_inst();
+        const bool is_cf_primitive = BT && (llvm::isa<llvm::BranchInst>(BT) ||
+                                            llvm::isa<llvm::SwitchInst>(BT) ||
+                                            llvm::isa<llvm::IndirectBrInst>(BT));
+        if (is_cf_primitive) {
             for (const NodeRef load_dep_ref : dependencies.at(br_ref)) {
                 const auto& load_dep_node = lookup(load_dep_ref);
                 if (load_dep_node.may_read()) {

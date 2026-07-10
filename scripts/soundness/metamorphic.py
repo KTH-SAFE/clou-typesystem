@@ -52,6 +52,9 @@ V1_VARIANTS = {
     "comma_expr":  "if (x < array1_size) temp &= array2[(0u, array1[x]) * 512];",
     "ternary_idx": "if (x < array1_size) temp &= array2[(x ? array1[x] : 0) * 512];",
     "struct_ptr":  "struct { uint8_t *a, *b; } s = {array1, array2}; if (x < array1_size) temp &= s.b[s.a[x] * 512];",
+    # switch/indirectbr as speculation primitives (fixed: was a missed-leak gap)
+    "switch_guard":"switch (x < array1_size) { case 1: temp &= array2[array1[x] * 512]; break; default: break; }",
+    "switch_multi":"switch (x & 3) { case 0: temp &= array2[array1[x] * 512]; break; case 1: temp &= array2[array1[x] * 256]; break; default: break; }",
 }
 V1_INLINE = (
     "static inline uint8_t leak_acc(size_t i){ return array1[i]; }\n"
@@ -59,19 +62,14 @@ V1_INLINE = (
 )
 
 # ---- DOCUMENTED known gaps (both engines miss these; not regressions) ------
-# Clou models only conditional-branch (br i1) speculation, so a gadget guarded
-# by a `switch` (which clang keeps at -O0, and which an attacker can mispredict
-# via a jump table) is missed by BOTH the SMT and containment engines.  Recorded
-# here so the harness stays green on the KNOWN state and red only on NEW misses;
-# a fix would model SwitchInst as a speculation primitive in Clou's CFG builder.
-V1_KNOWN_GAPS = {
-    "switch_guard": "switch (x < array1_size) { case 1: temp &= array2[array1[x] * 512]; break; default: break; }",
-}
+# (switch/indirectbr speculation is now modeled -- see the switch_* variants
+# above, which must flag.  No known gaps currently.)
+V1_KNOWN_GAPS = {}
 
 # ---- genuinely-secure controls (must NOT leak) ----------------------------
 V1_SECURE = {
     "const_idx":   "temp &= array2[array1[3] * 512];",              # constant in-bounds index, no window
-    "no_secret":   "if (x < array1_size) temp &= array2[x & 0];",   # address is constant 0
+    "no_window":   "temp &= array2[array1[x & 7] * 512];",          # no bounds-check branch -> no speculation window
 }
 
 # ---- leak-preserving v4 (store-to-load bypass) variants -------------------

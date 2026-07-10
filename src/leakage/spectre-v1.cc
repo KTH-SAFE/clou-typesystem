@@ -138,7 +138,9 @@ void SpectreV1_Detector::run_postdeps(const NodeRefVec& vec_, CheckMode mode) {
         z3::expr_vector taints {ctx()};
         for (const NodeRef ref : exec_window) {
             const auto& node = aeg.lookup(ref);
-            if (const llvm::BranchInst *BI = llvm::dyn_cast_or_null<llvm::BranchInst>(node.inst->get_inst())) {
+            const llvm::Instruction *TI = node.inst->get_inst();
+            if (TI && (llvm::isa<llvm::BranchInst>(TI) || llvm::isa<llvm::SwitchInst>(TI) ||
+                       llvm::isa<llvm::IndirectBrInst>(TI))) {
                 auto tfos = aeg.get_nodes(Direction::OUT, ref, aeg::Edge::Kind::TFO);
                 std::erase_if(tfos, [&] (const auto& p) {
                     return !exec_window.contains(p.first);
