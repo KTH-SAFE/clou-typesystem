@@ -387,7 +387,7 @@ struct LCMPass: public llvm::PassInfoMixin<LCMPass> {
             }
             llvm::errs() << "done\n";
             for (const llvm::Instruction *I : transmitters) {
-                llvm::errs() << "TRANSMITTER:";
+                llvm::errs() << "TRANSMITTER: " << F.getName() << " |";
                 const llvm::DebugLoc& dl = I->getDebugLoc();
                 if (dl) { llvm::errs() << " " << dl.getLine() << ":" << dl.getCol(); }
                 llvm::errs() << " " << *I << "\n";
