@@ -395,6 +395,46 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
     }
     if (!db.log().empty()) { db.dump(); }
 
+    // Debug: explain each address violation -- print its addr-predecessors and
+    // their inferred event types Gamma*, so a spurious <L,H> can be traced.
+    if (::getenv("CLOU_AXTYPES_TRACE")) {
+        axtypes::Typing typing(g);
+        std::map<int, std::vector<int>> addr_pred, data_pred, rf_pred;
+        for (const auto& [s, d] : g.addr) { addr_pred[d].push_back(s); }
+        for (const auto& [s, d] : g.data) { data_pred[d].push_back(s); }
+        for (const auto& [s, d] : g.rf)   { rf_pred[d].push_back(s); }
+        for (const auto& v : cr.violations) {
+            if (v.obs_name != "AddrObs") { continue; }
+            llvm::errs() << "TRACE AddrObs(" << v.eid << ")=" << v.ty.str()
+                         << "  gamma=" << typing.gamma().at(v.eid).str()
+                         << "  base=" << g.events.at(v.eid).base.str()
+                         << "  @" << loc_of(v.eid) << "\n";
+            for (int p : addr_pred[v.eid]) {
+                const auto& pe = g.events.at(p);
+                llvm::errs() << "    addr-pred " << p << " gamma="
+                             << typing.gamma().at(p).str() << " base=" << pe.base.str()
+                             << " kind=" << (int)pe.kind << " trans=" << pe.transient
+                             << " atk=" << pe.attacker << " @" << loc_of(p) << "\n";
+                // if the index type was raised above its seed, show the culprit
+                // value-flow sources (rf/rfx/data) and their types.
+                if (pe.base != typing.gamma().at(p)) {
+                    const auto show = [&] (const char *k, const std::vector<int>& srcs) {
+                        for (int s : srcs) {
+                            llvm::errs() << "        " << k << "-src " << s << " gamma="
+                                         << typing.gamma().at(s).str() << " base="
+                                         << g.events.at(s).base.str() << " kind="
+                                         << (int)g.events.at(s).kind << " @" << loc_of(s) << "\n";
+                        }
+                    };
+                    std::vector<int> rfx_s, data_s;
+                    for (const auto& [s, d] : g.rfx)  { if (d == p) rfx_s.push_back(s); }
+                    for (const auto& [s, d] : g.data) { if (d == p) data_s.push_back(s); }
+                    show("rf", rf_pred[p]); show("rfx", rfx_s); show("data", data_s);
+                }
+            }
+        }
+    }
+
     // Report transmitters matching the requested transmitter class (#1): Clou's
     // data/address modes (--deps=...,addr[_gep]) report address transmitters;
     // control modes (--deps=...,ctrl or spectre-v1 branch-predicate mode) report
