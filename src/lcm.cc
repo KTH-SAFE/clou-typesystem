@@ -16,6 +16,8 @@
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/ADT/SCCIterator.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/Transforms/Utils/PromoteMemToReg.h>
 
 #include "lcm.h"
 #include "config.h"
@@ -155,6 +157,29 @@ struct LCMPass: public llvm::PassInfoMixin<LCMPass> {
         if (!match) {
             std::cerr << "skipping file " << M.getSourceFileName() << "\n";
             return llvm::PreservedAnalyses::all();
+        }
+
+        // Option B (experiment, env-gated CLOU_MEM2REG): register elimination.
+        // Promote stack allocas -- the -O0 parameter/local spills that Clou
+        // otherwise turns into memory-read/write events -- to SSA registers
+        // before graph construction, approximating the paper's Section IV
+        // register-eliminated front-end.  This removes the spill/reload events
+        // that the over-approximate rfx can type-poison (the access-load FPs).
+        if (::getenv("CLOU_MEM2REG")) {
+            for (llvm::Function& F : M) {
+                if (F.isDeclaration()) { continue; }
+                llvm::DominatorTree DT(F);
+                std::vector<llvm::AllocaInst *> allocas;
+                for (llvm::Instruction& I : F.getEntryBlock()) {
+                    if (auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+                        if (llvm::isAllocaPromotable(AI)) { allocas.push_back(AI); }
+                    }
+                }
+                if (!allocas.empty()) {
+                    llvm::PromoteMemToReg(allocas, DT);
+                    FAM.invalidate(F, llvm::PreservedAnalyses::none());
+                }
+            }
         }
 
         llvm::CallGraph CG(M);
