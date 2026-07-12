@@ -18,6 +18,7 @@
 #include <llvm/ADT/SCCIterator.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/Transforms/Utils/PromoteMemToReg.h>
+#include <llvm/Transforms/Scalar/SROA.h>
 
 #include "lcm.h"
 #include "config.h"
@@ -179,6 +180,25 @@ struct LCMPass: public llvm::PassInfoMixin<LCMPass> {
                     llvm::PromoteMemToReg(allocas, DT);
                     FAM.invalidate(F, llvm::PreservedAnalyses::none());
                 }
+            }
+        }
+
+        // v4 experiment (env-gated CLOU_SROA): stronger, pointer-aware register
+        // elimination via SROA.  mem2reg cannot promote an alloca whose address
+        // escapes (e.g. the `data_slowptr = &data` pointer chases the STL
+        // Spectre-v4 litmus tests use to obscure the store target), so those
+        // stay as memory events and their rfx-poisoning taints a v4 access's
+        // address.  SROA resolves such chases.  Crucially, SROA is a *promotion*
+        // pass: it splits and promotes LOCAL allocas but does no cross-object
+        // optimization, so it does NOT eliminate the array store->load
+        // forwarding that carries the Spectre-v4 leak.  This is a soundness-
+        // sensitive transformation; it is validated empirically (oracle fuzzer,
+        // STL SMT-subset, metamorphic v4) and must never hide a leak.
+        if (::getenv("CLOU_SROA")) {
+            llvm::FunctionPassManager FPM;
+            FPM.addPass(llvm::SROAPass(llvm::SROAOptions::PreserveCFG));
+            for (llvm::Function& F : M) {
+                if (!F.isDeclaration()) { FPM.run(F, FAM); }
             }
         }
 
