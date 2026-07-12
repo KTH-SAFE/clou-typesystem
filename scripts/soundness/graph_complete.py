@@ -23,6 +23,15 @@ import json
 import os
 import re
 import subprocess
+import resource
+
+# Optional per-process memory cap (RLIMIT_AS) so a single runaway SMT/z3 run is
+# killed alone instead of OOM-ing the whole host.  Opt-in via CLOU_RLIMIT_GB.
+_RLIMIT_GB = os.environ.get("CLOU_RLIMIT_GB")
+def _mem_limit():
+    if _RLIMIT_GB:
+        b = int(float(_RLIMIT_GB) * 1024**3)
+        resource.setrlimit(resource.RLIMIT_AS, (b, b))
 import sys
 import tempfile
 
@@ -52,7 +61,8 @@ def compile_run(src, mode, sel, extra_env, extra_args, plugin, clang, out):
         [clang, "-g", "-fdeclspec", "-I", os.path.join(ROOT, "test"),
          "-Wno-#warnings", f"-fpass-plugin={plugin}", "-c", "-emit-llvm", "-S",
          "-o", os.path.join(out, "o.ll"), os.path.join(ROOT, src)],
-        env=env, capture_output=True, text=True)
+        env=env, capture_output=True, text=True,
+        preexec_fn=_mem_limit if _RLIMIT_GB else None)
     return out
 
 

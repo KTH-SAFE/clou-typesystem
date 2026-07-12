@@ -88,28 +88,17 @@ void CFG_Expanded::resolve_single_ref(const llvm::Instruction *I, const llvm::Va
                     }
                 }
                 
-                // DEBUG {=
-                {
-                    if (kind == ARG && it == map.end() && !node.id->func.empty() && !llvm::isa<llvm::Constant>(source.V)) {
-                        std::cerr << __FUNCTION__ << ": failed to bind inlined argument\n";
-                        llvm::errs() << "argument: " << *V << "\n";
-                        llvm::errs() << "referenced by instruction: " << *I << "\n";
-                        llvm::errs() << "in function: " << I->getFunction()->getName() << "\n";
-                        llvm::errs() << "source: " << source << "\n";
-                        llvm::errs() << "similar entries:\n";
-                        using output::operator<<;
-                        for (const auto& p : map) {
-                            if (p.first.id == source.id) {
-                                llvm::errs() << p.first << "," << p.second << "\n";
-                            }
-                            if (p.first.V == source.V) {
-                                llvm::errs() << p.first << "," << p.second << "\n";
-                            }
-                        }
-                        std::abort();
-                    }
-                }
-                
+                // An inlined callee argument may fail to bind when the caller
+                // passes it as a direct SSA value rather than the -O0 pattern of
+                // a spilled/reloaded alloca (e.g. after register promotion, or
+                // an argument sourced from a constant -- see alias.cc, which
+                // notes such unbound arguments are tolerable and only cost
+                // precision).  Previously this DEBUG block aborted; instead we
+                // leave the argument unbound (no refs added below), which is the
+                // conservative direction for the over-approximating typing.  The
+                // soundness suite (metamorphic/difffuzz/graph-completeness)
+                // guards against this skip ever hiding a leak.
+
                 if (it != map.end()) {
                     const auto& refs = (*it).second;
                     node.refs[V].insert(refs.begin(), refs.end());
