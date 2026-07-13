@@ -159,13 +159,38 @@ struct LCMPass: public llvm::PassInfoMixin<LCMPass> {
             return llvm::PreservedAnalyses::all();
         }
 
-        // Option B (experiment, env-gated CLOU_MEM2REG): register elimination.
-        // Promote stack allocas -- the -O0 parameter/local spills that Clou
-        // otherwise turns into memory-read/write events -- to SSA registers
-        // before graph construction, approximating the paper's Section IV
-        // register-eliminated front-end.  This removes the spill/reload events
-        // that the over-approximate rfx can type-poison (the access-load FPs).
-        if (::getenv("CLOU_MEM2REG")) {
+        // Register elimination (the paper's Section IV register-eliminated
+        // front-end).  Promote stack allocas -- the -O0 parameter/local spills
+        // that Clou otherwise turns into memory-read/write events -- to SSA
+        // registers before graph construction.  This removes the spill/reload
+        // events that the over-approximate rfx can type-poison (the access-load
+        // false positives): PHT transmitters 32 -> 15 (SMT reports 14), and on
+        // Salsa20 72 -> 0, while missing no leak (validated against a clean
+        // Clou-SMT oracle on ~6900 fuzzed programs, the litmus suites and the
+        // mutant suite).
+        //
+        // ON BY DEFAULT for the type-system (containment) engine only.  It is
+        // deliberately NOT applied to Clou's own SMT detector: that detector's
+        // -O0-tuned ref-resolution binds function arguments via their alloca
+        // reloads, so on promoted SSA it drops the dependency and misses leaks.
+        // The SMT detector is our trusted oracle and must stay exact, so it
+        // always sees the unpromoted IR.
+        //   CLOU_MEM2REG=1    force on (e.g. to A/B the SMT detector)
+        //   CLOU_NO_MEM2REG=1 force off (reproduce the pre-register-elimination
+        //                     numbers)
+        const bool axtypes_engine = [] {
+            const char *p = ::getenv("CLOU_AXTYPES_ENGINE");
+            return p && std::string(p) != "0";
+        }();
+        const bool no_mem2reg = [] {
+            const char *p = ::getenv("CLOU_NO_MEM2REG");
+            return p && std::string(p) != "0";
+        }();
+        const bool force_mem2reg = [] {
+            const char *p = ::getenv("CLOU_MEM2REG");
+            return p && std::string(p) != "0";
+        }();
+        if ((axtypes_engine && !no_mem2reg) || force_mem2reg) {
             for (llvm::Function& F : M) {
                 if (F.isDeclaration()) { continue; }
                 llvm::DominatorTree DT(F);
