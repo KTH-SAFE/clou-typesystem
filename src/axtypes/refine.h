@@ -4,9 +4,13 @@
 // (paper's Section V.D, made operational).
 //
 // The operator contract (invariants the implementation must never break):
-//   Refine_Phi(o, tau) = <pi_A(tau), L>   if  Phi |- stable_T(o)
-//                      = tau               otherwise
-//   (1) it only ever LOWERS pi_T; it never reads or writes pi_A;
+//   Refine_Phi(o, tau) = <pi_A(tau), pi_A(tau)>   if  Phi |- stable_T(o)
+//                      = tau                        otherwise
+//   (1) it lowers pi_T to pi_A (never below), and never reads or writes pi_A;
+//       lowering to pi_A rather than to L keeps the pair-type invariant
+//       pi_A <= pi_T (paper Sec. V-D).  For a flagged <L,H> observation the two
+//       agree (both give <L,L>); they differ only for a stable <H,H>, where
+//       lowering pi_T to L would break the invariant, so we lower to pi_A = H.
 //   (2) it fires only on a discharged obligation (no fact => identity);
 //   (3) the obligation is always stable_T(o) -- the same predicate containment
 //       checks.  A procedure proving anything weaker is a soundness bug.
