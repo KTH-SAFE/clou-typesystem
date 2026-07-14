@@ -47,25 +47,31 @@ std::map<int, Ty> event_typing(const Graph& g) {
 Typing::Typing(const Graph& g, RefineOp refine)
     : g_(g), gamma_(event_typing(g)), refine_(std::move(refine)) {}
 
-Ty Typing::eval(int eid) const { return refine_("ValObs", eid, gamma_.at(eid)); }
+// The observation rules and derived forms (D-Addr)--(D-Ctrl) read the *least
+// event typing* Gamma* (unrefined), per the paper (Sec. V-C): refinement is a
+// property of an observation, not of an event, and applies only to the final
+// observation type -- ObsTy^Phi(o) = Refine(o, ObsTy(o)).  Hence the joins below
+// use gamma_ directly, and each method wraps its result in refine_(...) once.
+// ValObs(e) is itself an observation and so is refinable in its own right.
+Ty Typing::eval(int eid) const { return gamma_.at(eid); }
 
-Ty Typing::ValObs(int eid) const { return eval(eid); }
+Ty Typing::ValObs(int eid) const { return refine_("ValObs", eid, gamma_.at(eid)); }
 
 Ty Typing::AddrTy(int m) const {
     Ty tau = g_.events.at(m).base_addr;
-    for (int e : g_.preds(g_.addr, m)) tau = tau.join(eval(e));
+    for (int e : g_.preds(g_.addr, m)) tau = tau.join(gamma_.at(e));
     return refine_("AddrObs", m, tau);
 }
 
 Ty Typing::DataTy(int w) const {
     std::vector<Ty> tys;
-    for (int e : g_.preds(g_.data, w)) tys.push_back(eval(e));
+    for (int e : g_.preds(g_.data, w)) tys.push_back(gamma_.at(e));
     return refine_("StoreObs", w, join_all(tys));
 }
 
 Ty Typing::PredTy(int b) const {
     std::vector<Ty> tys;
-    for (int e : g_.preds(g_.data, b)) tys.push_back(eval(e));
+    for (int e : g_.preds(g_.data, b)) tys.push_back(gamma_.at(e));
     return refine_("PredObs", b, join_all(tys));
 }
 
@@ -73,11 +79,11 @@ Ty Typing::CtrlTy(int u) const {
     // A ctrl predecessor is a branch (paper convention) -> use its predicate
     // type; or, when branches are not reified as events (Clou convention, where
     // ctrl originates from the deciding read directly), use that event's value
-    // type.  Both express "u's execution leaks the controlling value".
+    // type Gamma*.  Both express "u's execution leaks the controlling value".
     std::vector<Ty> tys;
     for (int c : g_.preds(g_.ctrl, u)) {
         const Event& ce = g_.events.at(c);
-        tys.push_back(ce.kind == Kind::Branch ? PredTy(c) : eval(c));
+        tys.push_back(ce.kind == Kind::Branch ? PredTy(c) : gamma_.at(c));
     }
     return refine_("CtrlObs", u, join_all(tys));
 }
