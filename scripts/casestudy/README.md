@@ -38,6 +38,27 @@ bounded loop counter) never exercise; the Clou SMT detector reports no
 transmitter there either, so this is a shared reporting boundary, not a soundness
 gap.
 
+## Constant-time crypto (precision)
+
+The same sound configuration that detects the bugs above reports **zero**
+transmitters on constant-time crypto -- the "no false positives on CT code" half
+of the evaluation:
+
+```sh
+scripts/casestudy/precision_crypto.sh
+```
+
+| Case | Function | Transmitters | Time |
+|---|---|---|---|
+| tea | `encipher` | 0 | <1 s |
+| Poly1305 | `crypto_onetimeauth_poly1305_tweet` | 0 | ~1 s |
+| Salsa20 (core) | `crypto_core_salsa20_tweet` | 0 | ~4 min |
+
+Register elimination is what makes the Salsa20 core (2060 nodes, fully unrolled)
+tractable at all -- without it the over-approximate `rf`/`rfx` graph build does
+not terminate.  Salsa20/Poly1305 use the vendored public-domain TweetNaCl targets
+in `crypto/` (see `crypto/NOTICE`); tea is `test/tea/` from the repo.
+
 ## Important: the invocation matters
 
 Detection only works with Clou's case-study configuration:
