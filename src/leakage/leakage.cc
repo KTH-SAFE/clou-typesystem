@@ -33,10 +33,23 @@
 
 extern Transmitters transmitters;
 
+// EXPERIMENTAL relational discharge (opt-in CLOU_TYPE_PREFILTER): the value-
+// sensitive type system's <L,H> flags, used to restrict the SMT detector's
+// candidate transmitters so the solver confirms only the (few) type-flagged
+// observations -- the linear typing is the pre-pass, the solver is the
+// per-observation relational (2-safety) discharge on the residual flags.
+static Transmitters g_type_prefilter;
+
 
 namespace aeg {
 
 void AEG::leakage(z3::solver& solver, TransmitterOutputIt out) {
+    ::g_type_prefilter.clear();
+    if (::getenv("CLOU_TYPE_PREFILTER")) {
+        test_axtypes(TransmitterOutputIt(::g_type_prefilter, ::g_type_prefilter.end()));
+        llvm::errs() << "TYPE-PREFILTER: " << ::g_type_prefilter.size()
+                     << " type-flagged candidates for " << function_name() << "\n";
+    }
     lkg::DetectorMain detector {*this, solver};
     
 #if 0
@@ -204,7 +217,16 @@ void DetectorMain::get_candidate_transmitters(NodeRefSet& candidate_transmitters
             candidate_transmitters.insert(ref);
         }
     });
-    
+
+    // relational discharge: keep only type-system <L,H>-flagged candidates, so
+    // the solver confirms only those (SMT precision on the type-flag subset).
+    if (!::g_type_prefilter.empty()) {
+        std::erase_if(candidate_transmitters, [&] (NodeRef ref) -> bool {
+            const llvm::Instruction *I = aeg.lookup(ref).inst->get_inst();
+            return !I || ::g_type_prefilter.find(I) == ::g_type_prefilter.end();
+        });
+    }
+
     // filter out any already-seen transmitters
     {
         std::erase_if(candidate_transmitters, [&] (NodeRef ref) -> bool {
