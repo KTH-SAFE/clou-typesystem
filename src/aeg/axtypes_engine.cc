@@ -23,6 +23,8 @@
 #include <llvm/IR/Module.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Support/KnownBits.h>
+#include <llvm/Transforms/Utils/PromoteMemToReg.h>
+#include <functional>
 
 #include "axtypes/refine.h"
 
@@ -351,6 +353,81 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
         return uses_slh_marker(ptr);
     };
 
+    // discharge procedure: bound-domination.  Discharges stable_T(AddrObs(m))
+    // when the effective address's variable index is *provably public* -- derived
+    // only from arguments (attacker-public, not secret), constants, public
+    // integer arithmetic, single-def promotable scalar slots (one reaching
+    // definition, so no bypassable store), and constant globals.  Such an index
+    // takes the same value on every architectural and transient run, so the
+    // address is secret-independent and stable even though it spans a public
+    // *range* (which known-bits refuses).  A load from a mutable global or an
+    // array element (e.g. secretarray[i]) is NOT public, so a probe whose index
+    // reads memory is never discharged.
+    //
+    // LIMITATION (why this is EXPERIMENTAL/opt-in): treating an llvm::Argument as
+    // public is UNSOUND inter-procedurally -- a callee's argument can carry a
+    // secret (pht2/pht3 pass the OOB-read secret as a parameter), and this check
+    // cannot distinguish it from an attacker-public top-level input.  A sound
+    // discharge for the STL/argument class requires the per-observation
+    // relational (SMT) check, not syntactic provenance.
+    std::function<bool(const llvm::Value *, int)> bd_public =
+        [&] (const llvm::Value *V, int budget) -> bool {
+        if (budget <= 0 || !V) { return false; }
+        if (llvm::isa<llvm::ConstantInt>(V)) { return true; }
+        if (llvm::isa<llvm::Argument>(V)) { return true; }
+        if (const auto *GV = llvm::dyn_cast<llvm::GlobalVariable>(V)) {
+            return GV->isConstant();
+        }
+        const auto *I = llvm::dyn_cast<llvm::Instruction>(V);
+        if (!I) { return false; }
+        if (llvm::isa<llvm::BinaryOperator>(I) || llvm::isa<llvm::CastInst>(I)) {
+            for (const llvm::Use& op : I->operands()) {
+                if (!bd_public(op.get(), budget - 1)) { return false; }
+            }
+            return true;
+        }
+        if (const auto *L = llvm::dyn_cast<llvm::LoadInst>(I)) {
+            // load of a constant global (immutable public value)
+            if (const auto *GV = llvm::dyn_cast<llvm::GlobalVariable>(
+                    L->getPointerOperand()->stripPointerCasts())) {
+                if (GV->isConstant()) { return true; }
+            }
+            // load of a single-def promotable scalar slot with a public value
+            const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(L->getPointerOperand());
+            if (!AI || !llvm::isAllocaPromotable(AI)) { return false; }
+            const llvm::StoreInst *only = nullptr;
+            for (const llvm::User *u : AI->users()) {
+                if (const auto *S = llvm::dyn_cast<llvm::StoreInst>(u)) {
+                    if (S->getPointerOperand() != AI || only) { return false; }
+                    only = S;
+                } else if (!llvm::isa<llvm::LoadInst>(u)) {
+                    return false;   // address escapes / other use
+                }
+            }
+            return only && bd_public(only->getValueOperand(), budget - 1);
+        }
+        return false;
+    };
+    const auto discharge_bound_domination = [&] (int eid) -> bool {
+        const llvm::Instruction *I = lookup(static_cast<NodeRef>(eid)).inst->get_inst();
+        if (!I) { return false; }
+        const llvm::Value *ptr = nullptr;
+        if (const auto *L = llvm::dyn_cast<llvm::LoadInst>(I)) { ptr = L->getPointerOperand(); }
+        else if (const auto *S = llvm::dyn_cast<llvm::StoreInst>(I)) { ptr = S->getPointerOperand(); }
+        const auto *GEP = llvm::dyn_cast_or_null<llvm::GetElementPtrInst>(ptr);
+        if (!GEP) { return false; }
+        // base must be a fixed public location (a global or a local slot), not a
+        // secret-derived pointer; every variable index must be provably public.
+        const llvm::Value *base = GEP->getPointerOperand()->stripPointerCasts();
+        if (!llvm::isa<llvm::GlobalValue>(base) && !llvm::isa<llvm::AllocaInst>(base) &&
+            !bd_public(base, 64)) { return false; }
+        for (const llvm::Value *idx : GEP->indices()) {
+            if (llvm::isa<llvm::ConstantInt>(idx)) { continue; }
+            if (!bd_public(idx, 64)) { return false; }
+        }
+        return true;
+    };
+
     // manual allowlist (audited, trusted -- no proof).
     std::unordered_set<std::string> ct_safe_locs;
     if (const char *env = ::getenv("CLOU_CT_SAFE")) {
@@ -367,6 +444,15 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
         uint64_t span = 0;
         if (discharge_known_bits(v.eid, span)) {
             db.add(v.obs_name, v.eid, "known-bits", loc_of(v.eid));
+        } else if (::getenv("CLOU_BOUND_DOM") && discharge_bound_domination(v.eid)) {
+            // EXPERIMENTAL, OFF by default: the syntactic bound-domination check
+            // is UNSOUND inter-procedurally -- an argument is attacker-public for
+            // a top-level victim but secret-carrying for a callee (cf. pht2/pht3,
+            // which pass the OOB-read secret as a parameter), and gamma cannot
+            // tell a spurious rfx-poisoned index from a real secret argument
+            // (both are <L,H>).  A sound discharge for this class needs the
+            // per-observation relational (SMT) check.  Opt in with CLOU_BOUND_DOM=1.
+            db.add(v.obs_name, v.eid, "bound-domination", loc_of(v.eid));
         } else if (discharge_slh(v.eid)) {
             db.add(v.obs_name, v.eid, "slh", loc_of(v.eid));
         } else if (ct_safe_locs.count(loc_of(v.eid))) {
