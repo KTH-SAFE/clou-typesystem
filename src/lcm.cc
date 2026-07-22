@@ -190,7 +190,13 @@ struct LCMPass: public llvm::PassInfoMixin<LCMPass> {
             const char *p = ::getenv("CLOU_MEM2REG");
             return p && std::string(p) != "0";
         }();
-        if ((axtypes_engine && !no_mem2reg) || force_mem2reg) {
+        // Register elimination is a v1-only precision transform.  A spill/reload
+        // pair is itself the store-to-load-forwarding pattern Spectre-v4
+        // exploits, so promoting it would erase v4 surface from the analysed IR;
+        // v4 is therefore typed on the unpromoted IR.  (Backend-reintroduced
+        // spills remain outside any IR-level model.)
+        const bool v4 = (leakage_class == LeakageClass::SPECTRE_V4);
+        if ((axtypes_engine && !no_mem2reg && !v4) || force_mem2reg) {
             for (llvm::Function& F : M) {
                 if (F.isDeclaration()) { continue; }
                 llvm::DominatorTree DT(F);
