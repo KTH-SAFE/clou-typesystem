@@ -14,6 +14,7 @@ add_library(aeg_objs OBJECT
   edge.h edge.cc
   inst.h inst.cc
   taint.h taint.cc
+  axtypes_engine.cc
   $<TARGET_OBJECTS:proto>
   )
 target_link_libraries(aeg_objs PRIVATE proto)

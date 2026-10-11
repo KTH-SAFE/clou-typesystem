@@ -63,6 +63,7 @@ bool analyze_callees = false;
 bool aggressive_filtering = false;
 unsigned file_timeout = 0;
 bool use_attacker_control_analysis = true;
+bool cloupy_json = false;
 
 namespace {
 std::optional<std::string> logdir;
@@ -102,6 +103,7 @@ Options:
     concrete-sourced-stores[=<bool>]
 --traceback <uint>   set max traceback via rf * (addr + data) edges.
 --witnesses <bool>   enable/disable generation of witness executions (default: on)
+--cloupy-json[=<bool>] export witness traces as cloupy JSON (cloupy-graph-v1) (default: off)
 --partial[=<bool>]   model partial executions in AEG (default: false)
 --fast[=<bool>]      enable/disable fast mode (default: off)
 --batch              batch mode (when all leakage output is going to one file)
@@ -170,6 +172,7 @@ void initialize_post() {
     make_dir(output_dir + "/tmp");
     make_dir(output_dir + "/lkg");
     make_dir(output_dir + "/logs");
+    make_dir(output_dir + "/cloupy");
     
     {
         std::stringstream ss;
@@ -252,6 +255,7 @@ int parse_args() {
         SPECTRE_V4,
         TRACEBACK,
         WITNESSES,
+        CLOUPY_JSON,
         PARTIAL,
         FAST,
         BATCH,
@@ -288,6 +292,7 @@ int parse_args() {
         {"spectre-v4", optional_argument, nullptr, SPECTRE_V4},
         {"traceback", required_argument, nullptr, TRACEBACK},
         {"witnesses", optional_argument, nullptr, WITNESSES},
+        {"cloupy-json", optional_argument, nullptr, CLOUPY_JSON},
         {"partial", optional_argument, nullptr, PARTIAL},
         {"fast", optional_argument, nullptr, FAST},
         {"batch", optional_argument, nullptr, BATCH},
@@ -487,7 +492,12 @@ int parse_args() {
                 witness_executions = parse_bool_opt(optarg);
                 break;
             }
-                
+
+            case CLOUPY_JSON: {
+                cloupy_json = parse_bool_opt(optarg);
+                break;
+            }
+
             case PARTIAL: {
                 partial_executions = parse_bool_opt(optarg);
                 break;

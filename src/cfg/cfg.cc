@@ -282,9 +282,15 @@ llvm::raw_ostream& operator<<(llvm::raw_ostream& os, const CFG::Translations::Va
 bool CFG::may_introduce_speculation(NodeRef ref) const {
     switch (leakage_class) {
         case LeakageClass::SPECTRE_V1:
-            // check if branch inst
+            // switch and indirectbr are speculation primitives too, not only
+            // conditional br.
             if (auto *Ip = std::get_if<const llvm::Instruction *>(&lookup(ref).v)) {
-                return llvm::isa<llvm::BranchInst>(*Ip) && po.fwd.at(ref).size() > 1;
+                const llvm::Instruction *I = *Ip;
+                const bool multiway =
+                    llvm::isa<llvm::BranchInst>(I) ||
+                    llvm::isa<llvm::SwitchInst>(I) ||
+                    llvm::isa<llvm::IndirectBrInst>(I);
+                return multiway && po.fwd.at(ref).size() > 1;
             } else {
                 return false;
             }

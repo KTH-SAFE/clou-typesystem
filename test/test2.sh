@@ -8,7 +8,7 @@ usage: $0 [-h] -O <output-dir> -T <test-path>.c -R <reference-path> -L <lcm-path
 EOF
 }
 
-CLANG="$(which clang-12)"
+CLANG="$(which clang-18)"
 DEBUGGER=
 VALGRIND=
 
@@ -41,7 +41,7 @@ while getopts "hO:T:R:L:A:C:gV" OPTC; do
 	    CLANG="$OPTARG"
 	    ;;
 	g)
-	    DEBUGGER="lldb-12 -- "
+	    DEBUGGER="lldb-18 -- "
 	    ;;
 	V)
 	    VALGRIND="valgrind -- "
@@ -58,7 +58,7 @@ shift $((OPTIND-1))
 rm -rf "$OUTDIR"
 mkdir -p "$OUTDIR"
 
-LCM_ARGS="-o $OUTDIR $ARGS" $DEBUGGER $VALGRIND "$CLANG" -g -fdeclspec $CFLAGS -Wno-\#warnings -Xclang -load -Xclang "$LCM" -c -emit-llvm -S -o "${OBJ}.o" "$TEST"
+LCM_ARGS="-o $OUTDIR $ARGS" $DEBUGGER $VALGRIND "$CLANG" -g -fdeclspec $CFLAGS -Wno-\#warnings -fpass-plugin="$LCM" -c -emit-llvm -S -o "${OBJ}.o" "$TEST"
 
 if ! [[ "$REF" && -f "$REF" ]]; then
     REF="/dev/null"

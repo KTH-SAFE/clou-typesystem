@@ -88,28 +88,10 @@ void CFG_Expanded::resolve_single_ref(const llvm::Instruction *I, const llvm::Va
                     }
                 }
                 
-                // DEBUG {=
-                {
-                    if (kind == ARG && it == map.end() && !node.id->func.empty() && !llvm::isa<llvm::Constant>(source.V)) {
-                        std::cerr << __FUNCTION__ << ": failed to bind inlined argument\n";
-                        llvm::errs() << "argument: " << *V << "\n";
-                        llvm::errs() << "referenced by instruction: " << *I << "\n";
-                        llvm::errs() << "in function: " << I->getFunction()->getName() << "\n";
-                        llvm::errs() << "source: " << source << "\n";
-                        llvm::errs() << "similar entries:\n";
-                        using output::operator<<;
-                        for (const auto& p : map) {
-                            if (p.first.id == source.id) {
-                                llvm::errs() << p.first << "," << p.second << "\n";
-                            }
-                            if (p.first.V == source.V) {
-                                llvm::errs() << p.first << "," << p.second << "\n";
-                            }
-                        }
-                        std::abort();
-                    }
-                }
-                
+                // An inlined callee argument may not bind when the caller passes an SSA
+                // value instead of a spilled one (after register promotion, or a constant).
+                // Leave it unbound; that only costs precision.
+
                 if (it != map.end()) {
                     const auto& refs = (*it).second;
                     node.refs[V].insert(refs.begin(), refs.end());

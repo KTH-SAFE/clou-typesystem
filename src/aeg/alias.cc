@@ -148,7 +148,7 @@ bool AEG::compatible_types_pointee(const llvm::Type *T1, const llvm::Type *T2) {
 llvm::AliasResult AEG::compute_alias(const AddrInfo& a, const AddrInfo& b) const {
     /* check if we already found result */
     if (const auto result = check_alias(a.vl(), b.vl())) {
-        if (result != llvm::MayAlias) {
+        if (result != llvm::AliasResult::MayAlias) {
             return result;
         }
     }
@@ -159,7 +159,7 @@ llvm::AliasResult AEG::compute_alias(const AddrInfo& a, const AddrInfo& b) const
     }
     
     if (a.vl() == b.vl()) {
-        return llvm::MustAlias;
+        return llvm::AliasResult::MustAlias;
     }
     
     
@@ -204,11 +204,12 @@ llvm::AliasResult AEG::compute_alias(const AddrInfo& a, const AddrInfo& b) const
     {
         const auto is = [] (const AddrInfo& a, const AddrInfo& b) -> bool {
             // check if alloca
-            if (llvm::isa<llvm::AllocaInst>(a.V)) {
+            if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(a.V)) {
                 // check if doesn't contain struct
-                if (!llvm::contains_struct(a.V->getType()->getPointerElementType())) {
+                if (!llvm::contains_struct(AI->getAllocatedType())) {
                     // check if GEP is struct
-                    if (b.V->getType()->getPointerElementType()->isStructTy()) {
+                    const llvm::Type *b_pointee = llvm::get_pointee_type(b.V);
+                    if (b_pointee && b_pointee->isStructTy()) {
                         return true;
                     }
                 }
@@ -258,11 +259,6 @@ llvm::AliasResult AEG::compute_alias(NodeRef a, NodeRef b) const {
 
 
 
-bool AEG::compatible_types(const llvm::Type *P1, const llvm::Type *P2) {
-    report("query: type\n");
-    assert(P1->isPointerTy() && P2->isPointerTy());
-    return compatible_types_pointee(P1->getPointerElementType(), P2->getPointerElementType());
-}
 #undef report
 
 AEG::AddressKind AEG::get_addr_kind(const llvm::Value *V) {
@@ -597,15 +593,15 @@ void AEG::construct_aliases(llvm::AliasAnalysis& AA) {
         std::size_t num_type_allocas = 0;
         std::size_t num_type_geps = 0;
         for (auto it = addrs.begin(); it != addrs.end(); ++it) {
-            if (llvm::isa<llvm::AllocaInst>(it->V)) {
+            if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(it->V)) {
                 allocas.push_back(it);
-                types[it->V->getType()->getPointerElementType()].first.push_back(it);
+                types[AI->getAllocatedType()].first.push_back(it);
                 ++num_type_allocas;
             } else if (const llvm::GetElementPtrInst *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(it->V)) {
                 if (!llvm::getelementptr_can_zero(GEP)) {
                     geps_nonzero.push_back(it);
                 }
-                types[GEP->getPointerOperandType()->getPointerElementType()].second.push_back(it);
+                types[GEP->getSourceElementType()].second.push_back(it);
                 ++num_type_geps;
             }
         }
@@ -615,10 +611,10 @@ void AEG::construct_aliases(llvm::AliasAnalysis& AA) {
             z3::expr_vector allocas {context};
             z3::expr_vector geps {context};
             for (const AddrInfo& addr : addrs) {
-                if (llvm::isa<llvm::AllocaInst>(addr.V) && !addr.V->getType()->getPointerElementType()->isStructTy()) {
+                if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(addr.V); AI && !AI->getAllocatedType()->isStructTy()) {
                     allocas.push_back(addr.e);
                 } else if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(addr.V)) {
-                    if (GEP->getPointerOperandType()->getPointerElementType()->isStructTy()) {
+                    if (GEP->getSourceElementType()->isStructTy()) {
                         geps.push_back(addr.e);
                     }
                 }

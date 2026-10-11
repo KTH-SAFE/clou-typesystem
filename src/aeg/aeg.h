@@ -5,6 +5,7 @@
 #include <unordered_set>
 #include <sstream>
 #include <set>
+#include <map>
 
 #include <llvm/IR/Instruction.h>
 #include <llvm/Analysis/AliasAnalysis.h>
@@ -67,6 +68,10 @@ public:
     void simplify();
     
     void test(TransmitterOutputIt out);
+
+    // Type engine: reports transmitters by typing an over-approximated graph.
+    // Non-const because enumerating rf/rfx uses AEG::exists.
+    void test_axtypes(TransmitterOutputIt out);
     
     std::string function_name() const;
     
@@ -290,7 +295,6 @@ private:
     llvm::AliasResult compute_alias(NodeRef a, NodeRef b) const;
     
     void add_alias_result(const ValueLoc& vl1, const ValueLoc& vl2, llvm::AliasResult res);
-    static bool compatible_types(const llvm::Type *P1, const llvm::Type *P2);
     static bool compatible_types_pointee(const llvm::Type *T1, const llvm::Type *T2);
     
     enum class AddressKind {

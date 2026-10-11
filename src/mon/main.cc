@@ -1,6 +1,7 @@
 #include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
+#include <csignal>
 #include <fcntl.h>
 #include <cstring>
 #include <cerrno>

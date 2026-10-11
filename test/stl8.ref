@@ -1,1 +1,2 @@
-ENTRY; STORE   store i32 0, i32* @case8_mult, align 4; LOAD   %5 = load i32, i32* @case8_mult, align 4; LOAD   %15 = load i8, i8* %14, align 1
+8:14;RF;10:38;ADDR;10:20;DATA;10:11;RF;11:24;ADDR;11:11;
+(none);RF;10:32;ADDR;10:20;DATA;10:11;RF;11:24;ADDR;11:11;

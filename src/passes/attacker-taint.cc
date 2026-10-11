@@ -1,12 +1,9 @@
-#include <llvm/Pass.h>
 #include <llvm/IR/Function.h>
 #include <llvm/Support/raw_ostream.h>
-#include <llvm/IR/LegacyPassManager.h>
-#include <llvm/Transforms/IPO/PassManagerBuilder.h>
 #include <llvm/IR/Instructions.h>
-#include <llvm/Analysis/MemoryDependenceAnalysis.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/Analysis/AliasAnalysis.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Support/raw_os_ostream.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/DebugLoc.h>
@@ -101,18 +98,17 @@ bool in_taint(const llvm::Value *V, const Value& in) {
 llvm::AliasResult alias(const llvm::Value *P, const llvm::Value *V, llvm::AliasAnalysis& AA) {
     llvm::AliasResult alias_result = AA.alias(P, V);
     switch (alias_result) {
-        case llvm::NoAlias:
-        case llvm::MustAlias:
+        case llvm::AliasResult::NoAlias:
+        case llvm::AliasResult::MustAlias:
             return alias_result;
             
-        case llvm::MayAlias: {
+        case llvm::AliasResult::MayAlias: {
             
             // This is nasty. Should simplify this later.
             
             const auto is_integral = [] (const llvm::Value *V) -> bool {
                 if (const llvm::AllocaInst *AI = llvm::dyn_cast<llvm::AllocaInst>(V)) {
-                    const llvm::PointerType *PT = AI->getType();
-                    if (PT->getPointerElementType()->isIntegerTy()) {
+                    if (AI->getAllocatedType()->isIntegerTy()) {
                         return true;
                     }
                 }
@@ -124,7 +120,7 @@ llvm::AliasResult alias(const llvm::Value *P, const llvm::Value *V, llvm::AliasA
             };
             
             if ((is_integral(V) && is_gep(P)) || (is_integral(P) && is_gep(V))) {
-                return llvm::NoAlias;
+                return llvm::AliasResult::NoAlias;
             }
             
             return alias_result;
@@ -146,12 +142,12 @@ Value transfer(const llvm::Instruction *I, const Value& in, llvm::AliasAnalysis&
         if (taint) {
             // erase 'may alias' stores
             std::erase_if(out.stores, [P, &AA] (const llvm::Value *V) -> bool {
-                return alias(P, V, AA) != llvm::NoAlias;
+                return alias(P, V, AA) != llvm::AliasResult::NoAlias;
             });
         } else {
             // erase 'must alias' stores
             std::erase_if(out.stores, [P, &AA] (const llvm::Value *V) -> bool {
-                return AA.alias(P, V) == llvm::MustAlias;
+                return AA.alias(P, V) == llvm::AliasResult::MustAlias;
             });
             
             // add new store
@@ -166,7 +162,7 @@ Value transfer(const llvm::Instruction *I, const Value& in, llvm::AliasAnalysis&
         
         bool taint = true;
         for (const llvm::Value *S : in.stores) {
-            if (AA.alias(L, S) == llvm::MustAlias) {
+            if (AA.alias(L, S) == llvm::AliasResult::MustAlias) {
                 taint = false;
                 break;
             }
@@ -227,20 +223,15 @@ Value transfer(const llvm::Instruction *I, const Value& in, llvm::AliasAnalysis&
     return out;
 }
 
-void AttackerTaintPass::getAnalysisUsage(llvm::AnalysisUsage& AU) const {
-    AU.addRequired<llvm::AAResultsWrapperPass>();
-    AU.addRequired<llvm::LoopInfoWrapperPass>();
-    // AU.addRequired<AnnotationPass>();
-    AU.setPreservesAll();
-}
-
+namespace {
 template <class Func>
-void AttackerTaintPass::for_each_instruction(const llvm::Function& F, Func func) {
+void for_each_instruction(const llvm::Function& F, Func func) {
     for (const llvm::BasicBlock& B : F) {
         for (const llvm::Instruction& I : B) {
             func(&I);
         }
     }
+}
 }
 
 bool AttackerTaintResults::get(const llvm::Value *V) const {
@@ -257,13 +248,10 @@ bool AttackerTaintResults::get(const llvm::Value *V) const {
     }
 }
 
-bool AttackerTaintPass::runOnFunction(llvm::Function& F) {
-    results = AttackerTaintResults();
+AttackerTaintResults compute_attacker_taint(llvm::Function& F, llvm::AAResults& AA, llvm::LoopInfo& LI) {
+    AttackerTaintResults results;
     results.F = &F;
-    
-    llvm::AliasAnalysis& AA = getAnalysis<llvm::AAResultsWrapperPass>().getAAResults();
-    llvm::LoopInfo& LI = getAnalysis<llvm::LoopInfoWrapperPass>().getLoopInfo();
-    // const Annotations& annotations = getAnalysis<AnnotationPass>().getResults();
+
     Annotations annotations;
     llvm::parse_annotations(*F.getParent(), std::inserter(annotations, annotations.end()));
     
@@ -340,7 +328,7 @@ bool AttackerTaintPass::runOnFunction(llvm::Function& F) {
         for (auto it1 = top.stores.begin(); it1 != top.stores.end(); ++it1) {
             for (auto it2 = std::next(it1); it2 != top.stores.end(); ++it2) {
                 const auto result = alias(*it1, *it2, AA);
-                if (result != llvm::NoAlias) {
+                if (result != llvm::AliasResult::NoAlias) {
                     os << **it1 << " - " << **it2 << " : " << result << "\n";
                 }
             }
@@ -470,28 +458,7 @@ bool AttackerTaintPass::runOnFunction(llvm::Function& F) {
     }
     
     
-    return false;
-}
-
-void AttackerTaintPass::print(llvm::raw_ostream& os, const llvm::Module *M) const {
-    os << results << "\n";
-}
-
-namespace {
-
-void registerPass(const llvm::PassManagerBuilder&, llvm::legacy::PassManagerBase& PM) {
-    PM.add(new AttackerTaintPass());
-}
-
-llvm::RegisterStandardPasses registerCFP0 {
-    llvm::PassManagerBuilder::EP_EarlyAsPossible,
-    registerPass,
-};
-
-llvm::RegisterPass<AttackerTaintPass> X {
-    "attacker_taint", "Attacker Taint Pass",
-};
-
+    return results;
 }
 
 

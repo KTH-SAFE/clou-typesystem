@@ -9,10 +9,12 @@ add_subdirectory(util)
 add_subdirectory(mon)
 add_subdirectory(dataflow)
 add_subdirectory(passes)
+add_subdirectory(axtypes)
 
 add_library(clou MODULE
   lcm.cc           lcm.h
   config.cc        config.h
+  cloupy_export.cc cloupy_export.h
   fol.h
   binrel.h
   graph.h
@@ -25,7 +27,7 @@ add_library(clou MODULE
   $<TARGET_OBJECTS:proto>
   )
 target_compile_options(clou PRIVATE -Wno-format-security -Wno-gnu-zero-variadic-macro-arguments -g -Wthread-safety-analysis)
-target_link_libraries(clou PRIVATE proto ${Z3_LIBRARIES} ${LIBPROFILER_LIBRARIES} attacker_taint)
+target_link_libraries(clou PRIVATE proto ${Z3_LIBRARIES} ${LIBPROFILER_LIBRARIES} attacker_taint axtypes)
 target_compile_definitions(clou PRIVATE CLOU=1)
 if(APPLE)
   target_link_options(clou PRIVATE -undefined dynamic_lookup)

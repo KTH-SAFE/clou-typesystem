@@ -41,13 +41,13 @@ struct PrintAliasPass final: public llvm::FunctionPass {
                 const llvm::AliasResult result = AA.alias(SI1->getPointerOperand(), SI2->getPointerOperand());
                 llvm::outs() << *SI1 << " ~ " << *SI2 << " : ";
                 switch (result) {
-                    case llvm::NoAlias:
+                    case llvm::AliasResult::NoAlias:
                         llvm::outs() << "no";
                         break;
-                    case llvm::MayAlias:
+                    case llvm::AliasResult::MayAlias:
                         llvm::outs() << "may";
                         break;
-                    case llvm::MustAlias:
+                    case llvm::AliasResult::MustAlias:
                         llvm::outs() << "must";
                         break;
                     default:

@@ -9,7 +9,7 @@ EOF
 }
 
 ARGS="${ARGS-}"
-CLANG="$(which clang-12)"
+CLANG="$(which clang-18)"
 
 while getopts "hO:T:L:A:" OPTC; do
     case $OPTC in
@@ -79,7 +79,7 @@ get_leakage() {
 }
 
 CFLAGS="-fdeclspec -Wno-#warnings"
-LCMFLAGS="-Xclang -load -Xclang $LCM"
+LCMFLAGS="-fpass-plugin=$LCM"
 
 # Compile to LLVM IR with Clang
 $CLANG $CFLAGS -c -emit-llvm -o $(get_ll_in 0) $TEST
@@ -87,7 +87,7 @@ $CLANG $CFLAGS -c -emit-llvm -o $(get_ll_in 0) $TEST
 # Iteratively run until there is no leakage
 
 analyze() {
-    env LCM_ARGS="${ARGS} -o$(get_dir $1)" $OPT -load $LCM -lcm < $(get_ll_in $1) > $(get_ll_out $1)
+    env LCM_ARGS="${ARGS} -o$(get_dir $1)" $OPT -load-pass-plugin=$LCM -passes=lcm < $(get_ll_in $1) > $(get_ll_out $1)
     [ -s $(get_leakage $1) ]
 }
 
