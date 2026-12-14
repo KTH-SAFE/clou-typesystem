@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Graph completeness: every edge of an SMT witness must be in the over-approximated graph.
+"""Graph completeness: every addr, data, ctrl and rf edge of an SMT witness must be
+in the over-approximated graph.
 
-Both engines run on the same IR, so node ids agree.
+Both engines run on the same IR, so node ids agree. Witness rfx edges are not
+compared: Clou's rfx is communication through cache state, and the type engine
+keeps only the pairs through which a read can obtain a value.
 Usage: graph_complete.py [--plugin P] [--clang clang-18]
 """
 import argparse
@@ -21,7 +24,7 @@ import sys
 import tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-KINDS = {"addr", "data", "ctrl", "rf", "rfx"}
+KINDS = {"addr", "data", "ctrl", "rf"}
 
 CASES = [
     ("test/pht1.c", "--spectre-v1=mode=classic", "victim_function_.*"),

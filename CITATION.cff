@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "Leakage containment by typing: analysis pass on Clou and Isabelle/HOL mechanization"
+type: software
+authors:
+  - family-names: Nemati
+    given-names: Hamed
+    affiliation: KTH Royal Institute of Technology
+repository-code: "https://github.com/KTH-SAFE/clou-typesystem"

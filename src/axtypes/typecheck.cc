@@ -5,10 +5,19 @@ namespace axtypes {
 namespace {
 
 // Least fixpoint of one component. The target component also follows rfx.
-std::map<int, bool> component_fixpoint(const Graph& g, bool use_rfx) {
+// merged: values also follow addr and ctrl, and take the address seed.
+std::map<int, bool> component_fixpoint(const Graph& g, bool use_rfx, bool merged) {
     std::map<int, bool> lvl;
-    for (const auto& [id, e] : g.events)
+    for (const auto& [id, e] : g.events) {
         lvl[id] = use_rfx ? e.base.t : e.base.a;
+        if (merged && (use_rfx ? e.base_addr.t : e.base_addr.a)) lvl[id] = true;
+    }
+
+    // A branch node stands for its predicate: the join of its data predecessors.
+    std::map<int, std::vector<int>> branch_data;
+    if (merged)
+        for (const auto& [x, b] : g.data)
+            if (g.events.count(b) && g.events.at(b).kind == Kind::Branch) branch_data[b].push_back(x);
 
     bool changed = true;
     while (changed) {
@@ -20,6 +29,20 @@ std::map<int, bool> component_fixpoint(const Graph& g, bool use_rfx) {
         if (use_rfx)
             for (const auto& [w, r] : g.rfx)
                 if (lvl.count(w) && lvl.count(r) && lvl[w] && !lvl[r]) { lvl[r] = true; changed = true; }
+        if (merged) {
+            for (const auto& [x, m] : g.addr)
+                if (lvl.count(x) && lvl.count(m) && lvl[x] && !lvl[m]) { lvl[m] = true; changed = true; }
+            for (const auto& [c, u] : g.ctrl) {
+                if (!lvl.count(c) || !lvl.count(u) || lvl[u]) continue;
+                bool src = lvl[c];
+                if (g.events.at(c).kind == Kind::Branch) {
+                    src = false;
+                    for (int x : branch_data[c])
+                        if (lvl.count(x) && lvl[x]) { src = true; break; }
+                }
+                if (src) { lvl[u] = true; changed = true; }
+            }
+        }
     }
     return lvl;
 }
@@ -32,17 +55,17 @@ Ty join_all(const std::vector<Ty>& tys) {
 
 }
 
-std::map<int, Ty> event_typing(const Graph& g) {
-    auto a = component_fixpoint(g, false);
-    auto t = component_fixpoint(g, true);
+std::map<int, Ty> event_typing(const Graph& g, bool merged) {
+    auto a = component_fixpoint(g, false, merged);
+    auto t = component_fixpoint(g, true, merged);
     std::map<int, Ty> gamma;
     for (const auto& [id, e] : g.events)
         gamma[id] = Ty(a[id], t[id]);
     return gamma;
 }
 
-Typing::Typing(const Graph& g, RefineOp refine)
-    : g_(g), gamma_(event_typing(g)), refine_(std::move(refine)) {}
+Typing::Typing(const Graph& g, RefineOp refine, bool merged)
+    : g_(g), gamma_(event_typing(g, merged)), refine_(std::move(refine)) {}
 
 // The joins below read unrefined event types. Refinement is applied once,
 // to the final observation type.
@@ -88,13 +111,15 @@ std::vector<std::pair<std::string, int>> cache_observer_obsset(const Graph& g) {
     return obs;
 }
 
-ContainResult check_containment(const Graph& g, RefineOp refine) {
-    Typing ty(g, refine);
+ContainResult check_containment(const Graph& g, RefineOp refine, bool merged) {
+    Typing ty(g, refine, merged);
     ContainResult res;
     for (const auto& [obs_name, eid] : cache_observer_obsset(g)) {
         Ty tau = (obs_name == "AddrObs") ? ty.AddrTy(eid) : ty.CtrlTy(eid);
         if (!tau.stable())
             res.violations.push_back({obs_name, eid, tau, g.events.at(eid).name});
+        else if (tau == SECRET)
+            res.classified.push_back({obs_name, eid, tau, g.events.at(eid).name});
     }
     res.ok = res.violations.empty();
     return res;

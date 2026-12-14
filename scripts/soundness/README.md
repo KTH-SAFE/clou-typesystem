@@ -8,8 +8,8 @@ They assert a superset relation only; precision is not tested here. All take
 |---|---|---|
 | `metamorphic.py` | leak-preserving variants of the v1 and v4 gadgets, a control-leak family (Kocher example 10) run in `mode=branch-predicate`, and a few secure controls | every leaking variant is flagged |
 | `difffuzz.py` | random Spectre-v1-shaped functions, both engines on the same IR | per function, every SMT transmitter is reported; violations are minimized |
-| `oracle_fuzz.py` | the same generator, but the SMT detector runs on the original IR and the type engine with register elimination | per function, every source location the SMT detector reports is flagged; `--mode branch-predicate` generates and checks control leaks |
-| `graph_complete.py` | SMT witnesses against the over-approximated graph | every witness edge is in the graph |
+| `oracle_fuzz.py` | the same generator, but the SMT detector runs on the original IR and the type engine with register elimination | per function, every source location the SMT detector reports whose address depends on a value read from an array is flagged; locations indexed by the input alone are counted and not required. `--mode branch-predicate` generates control leaks and requires all of them |
+| `graph_complete.py` | SMT witnesses against the over-approximated graph | every `addr`, `data`, `ctrl` and `rf` witness edge is in the graph |
 
 ```sh
 python3 scripts/soundness/metamorphic.py

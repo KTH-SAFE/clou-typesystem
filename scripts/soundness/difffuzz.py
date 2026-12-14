@@ -60,6 +60,43 @@ def gen_victim(name, rng, ctrl=False):
     return f"void victim_function_{name}(size_t x) {{ if ({guard}) {{ {body} }} }}\n"
 
 
+def index_kinds(victim):
+    """{column: True if the index of the array access at that column depends on a
+    value read from an array, False if it depends on the input x only}.
+
+    A variable is load-derived if it is the result of an array read or is computed
+    from such a variable. A spilled and reloaded copy of x is not."""
+    derived, kinds = set(), {}
+
+    def is_derived(expr):
+        return any(v in derived for v in re.findall(r"\bt\d+\b", expr))
+
+    def scan(start, text):
+        for m in re.finditer(r"array[12]\[", text):
+            i, depth = m.end(), 1
+            while depth:
+                depth += {"[": 1, "]": -1}.get(text[i], 0)
+                i += 1
+            kinds[start + m.start() + 1] = is_derived(text[m.end():i - 1])
+
+    stmt = re.compile(r"size_t (t\d+)_s = (.*?); size_t \*t\d+_p = &t\d+_s; size_t t\d+ = \*t\d+_p;"
+                      r"|size_t (t\d+) = (.*?);|temp &= (.*?);|if \((array1\[.*?) (?:== k|!= k|< k|& 1)\)")
+    for m in stmt.finditer(victim):
+        if m.group(1):
+            scan(m.start(2), m.group(2))
+            if is_derived(m.group(2)):
+                derived.add(m.group(1))
+        elif m.group(3):
+            scan(m.start(4), m.group(4))
+            if m.group(4).startswith("array1[") or is_derived(m.group(4)):
+                derived.add(m.group(3))
+        elif m.group(5):
+            scan(m.start(5), m.group(5))
+        else:
+            scan(m.start(6), m.group(6))
+    return kinds
+
+
 def transmitters(src, plugin, clang, engine):
     """{function: set of transmitter instructions} for one engine, or None on timeout."""
     out = tempfile.mkdtemp()

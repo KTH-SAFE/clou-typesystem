@@ -7,6 +7,7 @@
 #include "inst.h"
 #include "util/llvm.h"
 #include "config.h"
+#include "cfg/expanded.h"
 
 #include "axtypes/typecheck.h"
 #include "axtypes/clou_policy.h"
@@ -86,10 +87,10 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
     });
 
     // rf and rfx are not stored in the AEG. Deciding one exactly walks all other
-    // writes, so by default every same-location pair in admissible order is kept:
-    // a superset, at constant cost per pair. CLOU_AXTYPES_EXACT_COM=1 selects the
-    // exact check. The pruning switches are for comparison only; the two
-    // alias-based ones drop feasible edges.
+    // writes, so every same-location pair in admissible order is kept: a superset,
+    // at constant cost per pair. CLOU_AXTYPES_EXACT_COM=1 selects the exact check.
+    // The pruning switches are for comparison only; the two alias-based ones drop
+    // feasible edges. Which rfx pairs carry a value is decided further down.
     const bool alias_prune = [] {
         const char *p = ::getenv("CLOU_AXTYPES_ALIAS_PRUNE");
         return p && std::string(p) != "0";
@@ -122,6 +123,35 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
         const char *p = ::getenv("CLOU_AXTYPES_EXACT_COM");
         return p && std::string(p) != "0";
     }();
+    // Clou's rfx relates any two accesses to the same cache state: reads are
+    // sources too, and the order is the order of cache accesses. Rule T-RFX needs
+    // the pairs through which a read can obtain a value, so an rfx pair is kept only
+    // if its source may write (or is the entry), its destination may read (or is
+    // the exit), and the source precedes the destination in program order. A load
+    // that bypasses a store is handled by the stale-read seed below.
+    // CLOU_AXTYPES_RFX_VALUE (comparison): 0 keeps all of Clou's pairs, 1 drops only
+    // the pairs that cannot carry a value, 2 also orders them, 3 is the default.
+    const int rfx_value = [] {
+        const char *p = ::getenv("CLOU_AXTYPES_RFX_VALUE");
+        return p ? std::atoi(p) : 3;
+    }();
+    // before[n]: the proper ancestors of n. Node numbers are a topological order.
+    std::vector<std::vector<uint64_t>> before;
+    if (rfx_value >= 2) {
+        const std::size_t n = size(), words = (n + 63) / 64;
+        before.assign(n, std::vector<uint64_t>(words, 0));
+        for (NodeRef ref = 0; ref < n; ++ref) {
+            const auto it = po.po.rev.find(ref);
+            if (it == po.po.rev.end()) { continue; }
+            for (const NodeRef p : it->second) {
+                for (std::size_t w = 0; w < words; ++w) { before[ref][w] |= before[p][w]; }
+                before[ref][p / 64] |= (uint64_t {1} << (p % 64));
+            }
+        }
+    }
+    const auto precedes = [&] (NodeRef a, NodeRef b) -> bool {
+        return (before[b][a / 64] >> (a % 64)) & 1;
+    };
     for (const Edge::Kind kind : {Edge::RF, Edge::RFX}) {
         axtypes::Rel& rel = (kind == Edge::RF) ? g.rf : g.rfx;
 
@@ -137,6 +167,14 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
                 if (kind == Edge::RF && rf_alias_prune &&
                     !src_special && !lookup(dst).is_special() &&
                     compute_alias(src, dst) == llvm::AliasResult::NoAlias) {
+                    continue;
+                }
+                if (kind == Edge::RFX && rfx_value >= 1 &&
+                    !((src_special || lookup(src).may_write()) &&
+                      (lookup(dst).is_special() || lookup(dst).may_read()))) {
+                    continue;
+                }
+                if (kind == Edge::RFX && rfx_value >= 2 && !src_special && !precedes(src, dst)) {
                     continue;
                 }
                 z3::expr ex = context.FALSE;
@@ -259,6 +297,76 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
         }
     }
 
+    // Stale reads (store-bypass class only). A transient load that bypasses an
+    // earlier store reads what the location held before. Clou's detector accepts
+    // as bypassed store any earlier store that may write the load's address,
+    // unless the store has no address dependency and alias analysis separates the
+    // two; the same test is used here. The value read comes from an unknown older
+    // write, so the load is seeded <L,H>.
+    unsigned n_stale_seeds = 0;
+    const bool bypass_class = leakage_class == LeakageClass::SPECTRE_V4 ||
+                              leakage_class == LeakageClass::SPECTRE_PSF ||
+                              leakage_class == LeakageClass::ALL;
+    if (rfx_value >= 3 && bypass_class) {
+        std::vector<NodeRef> stores;
+        std::unordered_set<NodeRef> has_addr_dep;
+        for (const auto& [s, d] : g.addr) { has_addr_dep.insert(static_cast<NodeRef>(d)); }
+        for (const NodeRef ref : refs) {
+            const Node& node = lookup(ref);
+            if (!node.is_special() && node.may_write() && node.inst->is_memory()) { stores.push_back(ref); }
+        }
+        for (auto& [id, e] : g.events) {
+            if (e.kind != axtypes::Kind::Read || !e.transient || e.base == axtypes::LEAK) { continue; }
+            const NodeRef load = static_cast<NodeRef>(id);
+            const Node& load_node = lookup(load);
+            if (load_node.is_special() || !load_node.inst->is_memory()) { continue; }
+            for (const NodeRef store : stores) {
+                if (!precedes(store, load)) { continue; }
+                const Node& store_node = lookup(store);
+                if (!possibly(store_node.arch && store_node.write && same_addr(store, load))) { continue; }
+                if (!has_addr_dep.count(store) &&
+                    check_alias(store, load) == llvm::AliasResult::NoAlias) { continue; }
+                e.base = axtypes::LEAK;
+                ++n_stale_seeds;
+                break;
+            }
+        }
+    }
+
+    // Comparison switches. CLOU_AXTYPES_MERGED=1 types event values with the merged
+    // variant. CLOU_AXTYPES_SECRET=@global,#argno,... names architectural secrets: a
+    // read whose address is based on a listed global, or on a listed argument of the
+    // analysed function, returns a secret in every execution and is seeded <H,H>.
+    const bool merged = [] {
+        const char *p = ::getenv("CLOU_AXTYPES_MERGED");
+        return p && std::string(p) != "0";
+    }();
+    const bool compare_out = ::getenv("CLOU_AXTYPES_MERGED") || ::getenv("CLOU_AXTYPES_SECRET");
+    unsigned n_secret_seeds = 0;
+    if (const char *env = ::getenv("CLOU_AXTYPES_SECRET")) {
+        std::set<std::string> globals;
+        std::set<unsigned> args;
+        std::string s(env), tok; std::stringstream ss(s);
+        while (std::getline(ss, tok, ',')) {
+            if (tok.size() > 1 && tok[0] == '@') { globals.insert(tok.substr(1)); }
+            else if (tok.size() > 1 && tok[0] == '#') { args.insert(std::stoul(tok.substr(1))); }
+        }
+        for (auto& [id, e] : g.events) {
+            if (e.kind != axtypes::Kind::Read) { continue; }
+            const llvm::Value *ptr = read_address(id);
+            if (!ptr) { continue; }
+            const llvm::Value *obj = llvm::getUnderlyingObject(ptr);
+            bool hit = false;
+            if (const auto *GV = llvm::dyn_cast<llvm::GlobalVariable>(obj)) {
+                hit = globals.count(GV->getName().str()) != 0;
+            } else if (const auto *A = llvm::dyn_cast<llvm::Argument>(obj)) {
+                hit = args.count(A->getArgNo()) != 0 &&
+                      A->getParent()->getName().str() == std::string(function_name());
+            }
+            if (hit) { e.base = axtypes::SECRET; ++n_secret_seeds; }
+        }
+    }
+
     const auto loc_of = [&] (int eid) -> std::string {
         if (const llvm::Instruction *I = lookup(static_cast<NodeRef>(eid)).inst->get_inst())
             if (const llvm::DebugLoc& dl = I->getDebugLoc())
@@ -357,7 +465,7 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
     }
 
     // Flag, discharge address obligations, check again.
-    const auto cr0 = axtypes::check_containment(g);
+    const auto cr0 = axtypes::check_containment(g, axtypes::no_refine, merged);
     axtypes::FactDB db;
     for (const auto& v : cr0.violations) {
         if (v.obs_name != "AddrObs") { continue; }
@@ -370,7 +478,7 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
             db.add(v.obs_name, v.eid, "manual", loc_of(v.eid));
         }
     }
-    auto cr = axtypes::check_containment(g, axtypes::make_refine(db));
+    auto cr = axtypes::check_containment(g, axtypes::make_refine(db), merged);
 
     {
         // Refinement may only remove flags; otherwise keep the unrefined result.
@@ -390,7 +498,7 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
 
     // Explain each address violation.
     if (::getenv("CLOU_AXTYPES_TRACE")) {
-        axtypes::Typing typing(g);
+        axtypes::Typing typing(g, axtypes::no_refine, merged);
         std::map<int, std::vector<int>> addr_pred, data_pred, rf_pred;
         for (const auto& [s, d] : g.addr) { addr_pred[d].push_back(s); }
         for (const auto& [s, d] : g.data) { data_pred[d].push_back(s); }
@@ -448,6 +556,49 @@ void AEG::test_axtypes(TransmitterOutputIt out) {
                  << " transmitters=" << cr.violations.size()
                  << " addr=" << n_addr << " ctrl=" << n_ctrl
                  << " residual_seeds=" << n_residual_seeds << "\n";
+
+    // Comparison output: every violation and every <H,H> observation of both
+    // classes, and how many event types the merged variant raises.
+    if (compare_out) {
+        const auto two = axtypes::event_typing(g, false);
+        const auto mer = axtypes::event_typing(g, true);
+        unsigned raised = 0;
+        for (const auto& [id, ty] : two) { if (mer.at(id) != ty) { ++raised; } }
+        llvm::errs() << "AXTYPES-COMPARE: " << function_name() << " merged=" << merged
+                     << " events=" << g.events.size() << " raised=" << raised
+                     << " violations=" << cr.violations.size()
+                     << " classified=" << cr.classified.size()
+                     << " secret_seeds=" << n_secret_seeds
+                     << " stale_seeds=" << n_stale_seeds << "\n";
+        const auto dump_obs = [&] (const std::vector<axtypes::Violation>& vs) {
+            for (const auto& v : vs) {
+                llvm::errs() << "AXTYPES-OBS: " << function_name() << " " << v.obs_name << " "
+                             << v.eid << " " << v.ty.str() << " @" << loc_of(v.eid) << "\n";
+            }
+        };
+        dump_obs(cr.violations);
+        dump_obs(cr.classified);
+        // CLOU_AXTYPES_COMPARE_EVENTS=1: every event with its seed and both types,
+        // and the addr and ctrl edges.
+        if (::getenv("CLOU_AXTYPES_COMPARE_EVENTS")) {
+            static const char *kinds[] = {"read", "write", "branch", "special", "other"};
+            for (const auto& [id, ev] : g.events) {
+                llvm::errs() << "AXTYPES-EV: " << function_name() << " " << id << " "
+                             << kinds[static_cast<int>(ev.kind)] << " trans=" << ev.transient
+                             << " seed=" << ev.base.str() << " two=" << two.at(id).str()
+                             << " merged=" << mer.at(id).str() << " @" << loc_of(id) << "\n";
+            }
+            const auto dump_rel = [&] (const char *name, const axtypes::Rel& rel) {
+                for (const auto& [s, d] : rel) {
+                    llvm::errs() << "AXTYPES-EDGE: " << function_name() << " " << name << " "
+                                 << s << " " << d << "\n";
+                }
+            };
+            dump_rel("addr", g.addr); dump_rel("ctrl", g.ctrl); dump_rel("data", g.data);
+            llvm::errs() << "AXTYPES-EDGECOUNT: " << function_name() << " rf=" << g.rf.size()
+                         << " rfx=" << g.rfx.size() << "\n";
+        }
+    }
 }
 
 }

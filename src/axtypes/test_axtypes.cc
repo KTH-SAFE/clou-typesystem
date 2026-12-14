@@ -196,10 +196,41 @@ static void test_refinement() {
     CHECK(c1.ok, "refine: discharging the sole transmitter restores containment");
 }
 
+// The comparison variant, in which values also follow addr and ctrl.
+static void test_merged() {
+    {
+        Graph g = spectre_v1();
+        auto two = event_typing(g), mer = event_typing(g, true);
+        bool ordered = true;
+        for (const auto& [id, ty] : two) if (!ty.leq(mer.at(id))) ordered = false;
+        CHECK(ordered, "merged: never below the two-layer typing");
+        CHECK(eq(two, 16, PUBLIC) && eq(mer, 16, LEAK), "merged: the probe value takes its address type");
+        auto c2 = check_containment(g), cm = check_containment(g, no_refine, true);
+        CHECK(c2.violations.size() == cm.violations.size(), "merged: same report on the v1 graph");
+    }
+    {
+        // e0 reads a secret in every execution and guards e2; e2 reads a secret
+        // only transiently and guards the write e3.
+        Graph g;
+        g.add_event(0, Kind::Read, false, SECRET);
+        g.add_event(2, Kind::Read, true, LEAK);
+        g.add_event(3, Kind::Write);
+        g.add(g.ctrl, 0, 2);
+        g.add(g.ctrl, 2, 3);
+        auto c2 = check_containment(g);
+        CHECK(!c2.ok && c2.violations.size() == 1 && c2.violations[0].eid == 3,
+              "two-layer: transient-only leak below a secret guard is flagged");
+        auto cm = check_containment(g, no_refine, true);
+        CHECK(cm.ok, "merged: the same leak is typed <H,H> and not flagged");
+        CHECK(cm.classified.size() == 2, "merged: both guard observations are <H,H>");
+    }
+}
+
 int main() {
     test_rules();
     test_case_studies();
     test_refinement();
+    test_merged();
     if (failures) { std::printf("\n%d FAILURE(S)\n", failures); return 1; }
     std::printf("\nALL PASS\n");
     return 0;

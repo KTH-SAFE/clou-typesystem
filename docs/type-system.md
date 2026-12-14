@@ -26,10 +26,18 @@ unless its existence condition simplifies to false, and an event counts as
 transient unless it provably is not.
 
 `rf` and `rfx` are not stored in the AEG. Deciding one exactly needs a walk over
-all other writes, so every same-location write/read pair in admissible order is
-kept instead. This is a superset of the exact relation at constant cost per
-pair, and extra edges can only raise types. `CLOU_AXTYPES_EXACT_COM=1` selects
-the exact check.
+all other writes, so every same-location pair in admissible order is kept
+instead. This is a superset of the exact relation at constant cost per pair, and
+extra edges can only raise types. `CLOU_AXTYPES_EXACT_COM=1` selects the exact
+check.
+
+Clou's `rfx` is communication through cache state. It relates any two accesses
+to the same line, a read can be its source, and its order is the order of cache
+accesses. The typing rule for `rfx` needs the pairs through which a read can
+obtain a value, so a pair is kept only if its source may write, its destination
+may read, and the source precedes the destination in program order. A load that
+bypasses an earlier store is not such a pair. It is covered by a seed (below).
+`CLOU_AXTYPES_RFX_VALUE=0` keeps all of Clou's pairs, for comparison.
 
 For Spectre-v1 the pass first promotes stack slots to SSA (register
 elimination), so that `-O0` spills and reloads do not become memory events.
@@ -51,6 +59,26 @@ Whether an address is fixed is decided from the `addr` edges and from the
 address operand itself. After register elimination an index is often a function
 argument, which is not an event, so the operand has to be inspected directly.
 `CLOU_AXTYPES_RESIDUAL_SEED=0` disables that inspection.
+
+In a store-bypass run a transient load that may bypass an earlier store reads
+what the location held before, so it is seeded as well. Any earlier store that
+may write the load's address counts, unless that store has no address
+dependency and alias analysis separates the two. Clou's detector applies the
+same test.
+
+`CLOU_AXTYPES_SECRET=@global,#n,...` marks the reads of a global, or of the
+memory behind argument `n` of the analysed function, as secret in every
+execution (`<H,H>`). No benchmark uses it.
+
+## Comparison switches
+
+`CLOU_AXTYPES_MERGED=1` types event values with merged rules, in which an event
+also takes the type of its address and of its guard. The observation rules are
+unchanged. `mechanization/theories/LCM_Merged.thy` proves that the merged rules
+type every address and guard observation `<L,L>` exactly when the two-layer
+rules do. With `CLOU_AXTYPES_MERGED` or `CLOU_AXTYPES_SECRET` set, the pass
+prints every violation and every `<H,H>` observation (`AXTYPES-OBS:`), and
+`CLOU_AXTYPES_COMPARE_EVENTS=1` adds each event with its seed and both types.
 
 ## Refinement
 
@@ -85,6 +113,7 @@ Build as described in the top-level README. The scripts look for the plugin in
 `build-clean/src/libclou.so` and take another path as their first argument.
 
 ```sh
+isabelle build -c -D mechanization        # Isabelle2025-2
 cd tools/axtypes && PYTHONPATH=. python3 -m unittest discover -s tests
 (cd build-clean && ctest)
 scripts/litmus-table.sh
@@ -98,8 +127,12 @@ scripts/casestudy/precision_crypto.sh
 
 | Suite | SMT | Type engine | SMT locations not flagged |
 |---|---|---|---|
-| PHT (15 tests), address transmitters | 14 | 15 | 0 |
+| PHT (15 tests), address transmitters | 14 | 14 | 0 |
+| PHT example 10, control transmitters | 3 | 3 | 0 |
 | STL (13 tests) | 16 | 32 | 0 |
+
+Every additional STL report is an access whose address is computed from a load
+that may bypass an earlier store.
 
 ## Limits
 

@@ -2,9 +2,15 @@
 """Differential fuzzer with a separate oracle.
 
 Clou's SMT detector runs on the unpromoted IR, the type engine with register
-elimination, as two separate compilations. Per function, every location the
-oracle reports must be flagged by the type engine. Locations are source
-line:col, which both IRs share.
+elimination, as two separate compilations. Locations are source line:col, which
+both IRs share.
+
+Per function, the type engine must flag every location the oracle reports whose
+address depends on a value read from an array. The oracle also reports accesses
+indexed by the input alone when the input was spilled to the stack and reloaded
+through a pointer: it takes the reload for a transient secret. The reload returns
+the value just stored, so the type engine types it public once the spill is
+promoted. These locations are counted and printed, and are not required.
 
 Each compilation is limited to CLOU_RLIMIT_GB of address space (default 5).
 Usage: oracle_fuzz.py [-n N] [--seed S] [--per-file K] [--mode classic|branch-predicate]
@@ -54,22 +60,33 @@ def locs(src, plugin, clang, engine, mem2reg):
     return res
 
 
-def check_file(src, plugin, clang):
-    """{function: locations the oracle reports and the type engine does not}."""
+def check_file(src, plugin, clang, victims):
+    """{function: required locations the oracle reports and the type engine does not}.
+
+    victims maps a function name to its source line."""
     oracle = locs(src, plugin, clang, "smt", mem2reg=False)
     ours   = locs(src, plugin, clang, "axtypes", mem2reg=True)
     if oracle is None or ours is None:
         return None
     bad = {}
     for fn, oset in oracle.items():
-        missed = oset - ours.get(fn, set())
-        if missed:
-            bad[fn] = missed
+        # a control leak is required whatever the guarded access is indexed by
+        kinds = difffuzz.index_kinds(victims.get(fn, "")) if MODE == "classic" else {}
+        for loc in oset:
+            input_only = kinds.get(int(loc.split(":")[1])) is False
+            flagged = loc in ours.get(fn, set())
+            if input_only:
+                check_file.input_only += 1
+                check_file.input_only_flagged += flagged
+            elif not flagged:
+                bad.setdefault(fn, set()).add(loc)
     check_file.oracle_fns += sum(1 for o in oracle.values() if o)
     check_file.oracle_locs += sum(len(o) for o in oracle.values())
     return bad
 check_file.oracle_fns = 0
 check_file.oracle_locs = 0
+check_file.input_only = 0
+check_file.input_only_flagged = 0
 
 
 def main():
@@ -93,11 +110,14 @@ def main():
     nfiles = (a.n + a.per_file - 1) // a.per_file
     for b in range(nfiles):
         body = "#include \"pht.h\"\n"
+        victims = {}
         for i in range(a.per_file):
-            body += difffuzz.gen_victim(f"b{b}_{i}", rng, ctrl=ctrl)
+            v = difffuzz.gen_victim(f"b{b}_{i}", rng, ctrl=ctrl)
+            victims[f"victim_function_b{b}_{i}"] = v.rstrip("\n")
+            body += v
         with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
             f.write(body); path = f.name
-        bad = check_file(path, a.plugin, a.clang)
+        bad = check_file(path, a.plugin, a.clang, victims)
         os.unlink(path)
         if bad is None:
             skipped += a.per_file
@@ -114,13 +134,16 @@ def main():
           f"oracle leaks missed under mem2reg: {len(violations)}")
     print(f"oracle (clean Clou-SMT) reported {check_file.oracle_locs} leak location(s) "
           f"in {check_file.oracle_fns} function(s); each was checked against our tool")
+    if not ctrl:
+        print(f"of these, {check_file.input_only} index an array with the input only and are not "
+              f"required; the type engine flagged {check_file.input_only_flagged} of them")
     if violations:
         b, fn, miss, body = violations[0]
         print(f"FAIL: e.g. {fn} misses Clou-SMT leak location(s) {sorted(miss)}")
         print("--- offending file (first violation) ---")
         print(body)
         return 1
-    print("PASS: mem2reg tool catches every clean-Clou-SMT leak on all fuzzed inputs")
+    print("PASS: mem2reg tool catches every required clean-Clou-SMT leak on all fuzzed inputs")
     return 0
 
 

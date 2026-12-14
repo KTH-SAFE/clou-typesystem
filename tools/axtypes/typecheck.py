@@ -6,11 +6,15 @@ from lattice import Ty, L, H, PUBLIC, join_all
 from graph import Graph, Event, BRANCH
 
 
-def _component_fixpoint(g: Graph, use_rfx: bool) -> Dict[int, bool]:
-    """Least fixpoint of one component; the target component also follows rfx."""
+def _component_fixpoint(g: Graph, use_rfx: bool, merged: bool = False) -> Dict[int, bool]:
+    """Least fixpoint of one component; the target component also follows rfx.
+
+    merged: values also follow addr and ctrl, and take the address seed."""
     lvl: Dict[int, bool] = {}
     for e in g.events.values():
         seed = e.base.t if use_rfx else e.base.a
+        if merged and (e.base_addr.t if use_rfx else e.base_addr.a):
+            seed = True
         lvl[e.id] = seed
 
     changed = True
@@ -29,13 +33,30 @@ def _component_fixpoint(g: Graph, use_rfx: bool) -> Dict[int, bool]:
                 if w in lvl and r in lvl and lvl[w] and not lvl[r]:
                     lvl[r] = True
                     changed = True
+        if merged:
+            for (x, m) in g.addr:
+                if x in lvl and m in lvl and lvl[x] and not lvl[m]:
+                    lvl[m] = True
+                    changed = True
+            for (c, u) in g.ctrl:
+                if c not in lvl or u not in lvl or lvl[u]:
+                    continue
+                # a branch node stands for its predicate
+                if g.events[c].kind == BRANCH:
+                    src = any(lvl.get(x, False) for x in g.data_sources(c))
+                else:
+                    src = lvl[c]
+                if src:
+                    lvl[u] = True
+                    changed = True
     return lvl
 
 
-def event_typing(g: Graph) -> Dict[int, Ty]:
-    """Least event typing."""
-    a = _component_fixpoint(g, use_rfx=False)
-    t = _component_fixpoint(g, use_rfx=True)
+def event_typing(g: Graph, merged: bool = False) -> Dict[int, Ty]:
+    """Least event typing. merged=True is the comparison variant in which the
+    value of an event also takes the type of its address and of its guard."""
+    a = _component_fixpoint(g, use_rfx=False, merged=merged)
+    t = _component_fixpoint(g, use_rfx=True, merged=merged)
     gamma: Dict[int, Ty] = {}
     for eid in g.events:
         gamma[eid] = Ty(a[eid], t[eid])
@@ -53,9 +74,9 @@ def no_refine(_obs: str, _eid: int, tau: Ty) -> Ty:
 class Typing:
     """Observation types of a graph. Joins read event types; refinement is applied once, to the result."""
 
-    def __init__(self, g: Graph, refine: RefineOp = no_refine):
+    def __init__(self, g: Graph, refine: RefineOp = no_refine, merged: bool = False):
         self.g = g
-        self.gamma = event_typing(g)
+        self.gamma = event_typing(g, merged)
         self.refine = refine
 
     def ValObs(self, eid: int) -> Ty:
@@ -119,9 +140,9 @@ class Violation:
 
 
 def check_containment(g: Graph, refine: RefineOp = no_refine,
-                      obsset=None):
+                      obsset=None, merged: bool = False):
     """Return (ok, violations): ok iff every checked observation is stable."""
-    ty = Typing(g, refine)
+    ty = Typing(g, refine, merged)
     if obsset is None:
         obsset = cache_observer_obsset(g)
     violations = []

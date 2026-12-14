@@ -226,5 +226,46 @@ class TestContainmentProperties(unittest.TestCase):
         self.assertTrue(len(v1) <= len(v0))
 
 
+def _gadget_under_secret_guard():
+    """A transient-only leak below an architecturally secret guard: e0 reads a
+    secret in every execution and guards e2; e2 reads a secret only transiently
+    and guards the write e3."""
+    g = Graph()
+    g.add_event(0, READ, base=SECRET)
+    g.add_event(2, READ, transient=True, base=LEAK)
+    g.add_event(3, WRITE)
+    g.add("ctrl", 0, 2)
+    g.add("ctrl", 2, 3)
+    return g
+
+
+class TestMergedVariant(unittest.TestCase):
+    """The comparison variant, in which values also follow addr and ctrl."""
+
+    def test_never_below_two_layer(self):
+        for make in (cases.spectre_v1, cases.spectre_v4, cases.spectre_rsb):
+            g = make()[0]
+            two, mer = event_typing(g), event_typing(g, merged=True)
+            for eid in g.events:
+                self.assertTrue(two[eid].leq(mer[eid]))
+
+    def test_probe_value_takes_address_type(self):
+        g, exp = cases.spectre_v1()
+        self.assertEqual(event_typing(g)[16], PUBLIC)
+        self.assertEqual(event_typing(g, merged=True)[16], LEAK)
+        # the report is the same
+        ok, viol = check_containment(g, merged=True)
+        self.assertEqual({(v.obs_name, v.eid) for v in viol}, exp["leaks"])
+
+    def test_merged_hides_leak_under_secret_guard(self):
+        g = _gadget_under_secret_guard()
+        ok2, v2 = check_containment(g)
+        self.assertFalse(ok2)
+        self.assertEqual({(v.obs_name, v.eid) for v in v2}, {("CtrlObs", 3)})
+        okm, vm = check_containment(g, merged=True)
+        self.assertTrue(okm, f"merged raises the guard to <H,H>: {vm}")
+        self.assertEqual(Typing(g, merged=True).CtrlTy(3), SECRET)
+
+
 if __name__ == "__main__":
     unittest.main()

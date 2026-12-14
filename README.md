@@ -1,3 +1,23 @@
+# Leakage containment by typing
+
+This repository accompanies the paper *Leakage Containment by Typing* by
+Hamed Nemati. It contains two parts.
+
+- An analysis pass that checks leakage containment by typing, over the
+  execution graphs of the Clou Spectre analyser, ported to LLVM 18
+  (`src/axtypes/`, `src/aeg/axtypes_engine.cc`, `tools/axtypes/`, and the
+  experiment scripts under `scripts/`). See [Type-system engine](#type-system-engine)
+  and `docs/type-system.md`.
+- The Isabelle/HOL mechanization of the type system and its soundness proof,
+  in [`mechanization/`](mechanization/).
+
+The tag `submitted-2026-10` marks the version submitted for review. Later
+commits make the value-carrying `rfx` relation the default and add the
+comparison with merged typing rules.
+
+The analysis is built on Clou by Nicholas Mosier and colleagues (Stanford
+University), whose original description follows.
+
 # Clou
 Clou is a static analysis tool for detecting and mitigating Spectre vulnerabilities in programs.
 Clou is implemented as a custom IR pass in LLVM.
@@ -18,7 +38,7 @@ If you're interested in the theoretical foundation -- leakage containment models
 
 This fork adds a second detection engine to Clou: a containment check by typing,
 run over the same execution graphs that Clou's SMT detector explores. It is the
-implementation evaluated in the accompanying submission.
+implementation evaluated in the accompanying paper.
 
 - `src/axtypes/` and `src/aeg/axtypes_engine.cc`: the engine. Select it with `CLOU_AXTYPES_ENGINE=1`.
 - `tools/axtypes/`: the same calculus in Python, with unit tests.
