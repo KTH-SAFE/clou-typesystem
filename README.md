@@ -1,146 +1,123 @@
 # Leakage containment by typing
 
-This repository accompanies the paper *Leakage Containment by Typing* by
-Hamed Nemati. It contains two parts.
+Code and proofs for *Leakage Containment by Typing* by Hamed Nemati.
 
-- An analysis pass that checks leakage containment by typing, over the
-  execution graphs of the Clou Spectre analyser, ported to LLVM 18
-  (`src/axtypes/`, `src/aeg/axtypes_engine.cc`, `tools/axtypes/`, and the
-  experiment scripts under `scripts/`). See [Type-system engine](#type-system-engine)
-  and `docs/type-system.md`.
-- The Isabelle/HOL mechanization of the type system and its soundness proof,
-  in [`mechanization/`](mechanization/).
+The paper checks leakage containment with a type system over the execution
+graphs of leakage containment models (LCMs), and shows that under its adequacy
+assumptions containment gives speculative constant-time for a chosen observer.
+This repository has the Isabelle/HOL development of that result and an
+implementation of the type system as a detection engine in Clou, a Spectre
+analyser for LLVM IR.
 
-The tag `submitted-2026-10` marks the version submitted for review. Later
-commits make the value-carrying `rfx` relation the default and add the
-comparison with merged typing rules.
+The tag `submitted-2026-10` is the version submitted for review. Since then the
+engine keeps only the `rfx` pairs that can carry a value, and `mechanization/`
+has one more theory, `LCM_Merged`. `docs/type-system.md` describes the current
+behaviour.
 
-The analysis is built on Clou by Nicholas Mosier and colleagues (Stanford
-University), whose original description follows.
+## What is where
 
-# Clou
-Clou is a static analysis tool for detecting and mitigating Spectre vulnerabilities in programs.
-Clou is implemented as a custom IR pass in LLVM.
-It takes a C source file as input, compiles it to LLVM IR using Clang 18, and analyzes each defined function one-by-one.
+| Path | Contents |
+|---|---|
+| `mechanization/` | Isabelle/HOL session `LCM_Types`: the calculus, least typing, soundness and examples. See its README. |
+| `src/axtypes/` | The type checker: event and observation typing, refinement, the containment check. |
+| `src/aeg/axtypes_engine.cc` | Builds the typed graph from Clou's AEG, seeds it, discharges refinement facts and reports transmitters. |
+| `tools/axtypes/` | The same calculus in Python, with unit tests. |
+| `scripts/litmus-table.sh` | Kocher PHT and STL litmus suites, type engine against Clou's SMT detector. |
+| `scripts/casestudy/` | The OpenSSL bugs and constant-time crypto. |
+| `scripts/soundness/` | Mutation tests and differential fuzzing against the SMT detector. |
+| `docs/type-system.md` | Options, seed policies, refinement and limits. |
 
-> **LLVM 18 port.** Clou originally targeted LLVM/Clang 12. It has been ported to
-> **LLVM/Clang 18**: the analysis pass is now a **new PassManager plugin** loaded
-> into clang with `-fpass-plugin=<path>/libclou.so` (the legacy
-> `-Xclang -load` / `PassManagerBuilder` mechanism was removed upstream). It also
-> builds against opaque pointers and the current libstdc++. Configure the build
-> with `-DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm`.
-Eventually, Clou outputs a list of transmitters and a set of consistent candidate executions that give witness to detected Spectre vulnerabilities.
-Clou is optimized to detect universal data transmitters, but it can identify other kinds of transmitters as well.
+The rest of the tree is Clou, ported from LLVM 12 to LLVM 18. It now loads into
+clang as a new pass manager plugin (`-fpass-plugin`). Clou's own benchmark
+scripts (`run-bench.sh`, `table.sh`) are unchanged and not used here.
 
-If you're interested in the theoretical foundation -- leakage containment models -- and implementation details of Clou, see the Clou [ISCA'22 paper](https://doi.org/10.1145/3470496.3527412).
+## Building
 
-# Type-system engine
+You need LLVM/Clang 18. On Ubuntu 24.04:
 
-This fork adds a second detection engine to Clou: a containment check by typing,
-run over the same execution graphs that Clou's SMT detector explores. It is the
-implementation evaluated in the accompanying paper.
+    sudo apt install clang-18 llvm-18-dev libz3-dev libprotobuf-dev protobuf-compiler \
+        libgoogle-perftools-dev libgdbm-dev libboost-dev cmake
+    mkdir build-clean && cd build-clean
+    CC=clang-18 CXX=clang++-18 cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+        -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm -DCMAKE_CXX_FLAGS="-fPIC" ..
+    make -j$(nproc) clou mon axtypes_test
 
-- `src/axtypes/` and `src/aeg/axtypes_engine.cc`: the engine. Select it with `CLOU_AXTYPES_ENGINE=1`.
-- `tools/axtypes/`: the same calculus in Python, with unit tests.
-- `scripts/litmus-table.sh`, `scripts/casestudy/`, `scripts/soundness/`: the experiments.
+The pass ends up in `build-clean/src/libclou.so`, which is where the scripts
+look for it. The `Dockerfile` installs the same packages on Ubuntu 24.04 if you
+would rather work in a container.
 
-`docs/type-system.md` describes the engine, its options, and how to run the tests.
+The proofs need Isabelle2025-2. From the top of the repository:
 
-# Installation
+    isabelle build -c -D mechanization
 
-Note: in the following instructions, replace `$CLOU_REPO` with the absolute path to this repository or set the environment variable to be the absolute path to this repository.
+## Running it on a file
 
-## Docker
-1. cd into root directory of this repo: `cd $CLOU_REPO`
-1. Build the docker image using our wrapper script: `./docker-build.sh clou`. This will probably take 5-10 minutes.
-2. Run an instance of the built image with: `./docker-run.sh clou`
-4. Compile Clou: 
-```sh
-cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo ..
-make -j$(nproc)
-```
+Clou runs inside clang and reads its options from `LCM_ARGS`. With
+`CLOU_AXTYPES_ENGINE=1` the type engine does the detection; without it Clou's
+SMT detector runs as before. From the top of the repository:
 
-## Local system (LLVM 18)
-On a system with LLVM/Clang 18 installed (e.g. Ubuntu: `apt install clang-18
-llvm-18-dev libz3-dev libprotobuf-dev protobuf-compiler libgoogle-perftools-dev
-libgdbm-dev libboost-dev`):
-```sh
-mkdir build-clean && cd build-clean
-CC=clang-18 CXX=clang++-18 cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-    -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm -DCMAKE_CXX_FLAGS="-fPIC" ..
-make -j$(nproc) clou mon
-```
-This produces `src/libclou.so` (the analysis pass plugin) and `src/mon` (the
-monitor used for large benchmarks). Run Clou on a C source file with:
-```sh
-LCM_ARGS="-o <output-dir> <clou-args>" \
-  clang-18 -g -fdeclspec -fpass-plugin=build-clean/src/libclou.so \
-  -c -emit-llvm -S -o out.ll input.c
-```
+    CLOU_AXTYPES_ENGINE=1 \
+    LCM_ARGS="-o out -Epo,tfo,addr,addr_gep,rf,rfx -d250 --window 500 --lsq=50 \
+              --traceback=2 --aa=transient --partial \
+              --spectre-v1=mode=classic -fvictim_function_.*" \
+    clang-18 -g -fdeclspec -fpass-plugin=build-clean/src/libclou.so \
+        -c -emit-llvm -S -o pht1.ll test/pht1.c
 
-# Reproducing Results from the Clou Paper
+Every flagged access is printed on stderr as a `TRANSMITTER:` line with its
+source line and column. For `test/pht1.c` that is the probe at 5:19. Clou also
+leaves an empty file called `log` in the current directory.
 
-This section describes how to reproduce the results presented in Table 2 of the Clou paper.
-All commands should be run _within_ the Clou docker container.
+`docs/type-system.md` covers the other switches: seed policies, register
+elimination, refinement facts and the comparison options.
 
-For each benchmark (i.e., multi-row in that table), we run Clou multiple times, with different combinations of Spectre detector (Clou-PHT for Spectre v1 or Clou-STL for Spectre v4) and transmitter class (dt, ct, udt, uct).
-The following is a breakdown of the various benchmarks, including the different parameter combinations in cartesian-product notation.
+## Reproducing the results in the paper
 
-The Clou paper evaluates 4 litmus test suites:
-- pht (Spectre v1 / bounds check bypass) - {v1} x {dt,ct,udt,uct}
-- stl (Spectre v4 / speculative store forwarding) - {v4} x {dt,ct,udt,uct}
-- fwd (Spectre v1.1 / bounds check bypass write) - {v1,v4} x {dt,ct,udt,uct}
-- new (new variant of Spectre v1.1) - {v1,v4} x {dt,ct,udt,uct}
+Litmus suites, i.e., the PHT and STL rows of the comparison table:
 
-and 4 crypto benchmarks:
-- [tea](https://en.wikipedia.org/wiki/Tiny_Encryption_Algorithm) - {v1,v4} x {udt,uct}
-- [donna](http://code.google.com/p/curve25519-donna/) - {v1,v4} x {udt,uct}
-- [secretbox](https://github.com/jedisct1/libsodium/tree/master/src/libsodium/crypto_secretbox) - {v1,v4} x {udt,uct}
-- ssl3-digest - {v1,v4} x {udt,uct}
-- mee-cbc - {v1,v4} x {udt,uct}
+    scripts/litmus-table.sh
 
-and 2 crypto libraries:
-- [libsodium](https://libsodium.org) - {v1,v4} x {udt,uct}
-- [OpenSSL](https://openssl.org) - {v1,v4} x {udt}
+The totals should read 14 transmitters for the SMT detector and 14 for the type
+engine on PHT, 3 and 3 for PHT example 10 in control mode, and 16 and 32 on STL,
+with no SMT location missed.
 
-## Running the Tests
+Constant-time crypto. tea, Poly1305 and the Salsa20 core should all come out
+leak-free:
 
-To run a single test for a single benchmark, use the script `/clou/scripts/run-bench.sh`.
-The general usage to run benchmark `BENCH` with detector `TYPE` and transmitter class `XMIT` is:
-```bash
-$ /clou/scripts/run-bench.sh -t TYPE -x XMIT BENCH
-```
-The output directory containing all analysis results is by default stored in a directory named `$BENCH-$TYPE-$XMIT`.
+    scripts/casestudy/precision_crypto.sh
 
-For example, to run a single test for benchmark `pht` looking for Spectre v1 leakage and universal data transmitters:
-```bash
-$ /clou/scripts/run-bench.sh -t v1 -x udt pht
-```
-To run all tests for benchmark `fwd`:
-```bash
-for TYPE in v1 v4; do
-  for XMIT in dt ct udt uct; do
-    /clou/scripts/run-bench -t $TYPE -x $XMIT fwd
-  done
-done
-```
+The OpenSSL bugs Clou found. This fetches OpenSSL and libsodium, so it needs
+network access:
 
-For full usage of the `run-bench.sh` script, run 
-```bash
-$ /clou/scripts/run-bench.sh -h
-```
+    export LCM_BUILD=$PWD/build-clean
+    scripts/casestudy/fetch_libs.sh
+    scripts/casestudy/configure_libs.sh
+    scripts/casestudy/validate_openssl.sh
 
-For the larger, non-litmus benchmarks (tea, donna, secretbox, ssl3-digest, mee-cbc, libsodium, OpenSSL), `run-bench.sh` will spawn an interactive tmux window with two panes -- one for Clou's compilation/analysis job, and one for Clou's monitor, which shows which functions Clou is currently analyzing. 
-Once the main analysis job is done, you'll have to manually kill the monitor job (e.g., Ctrl+C then Ctrl+D).
+It should flag the documented transmitter of all seven bugs.
+`scripts/casestudy/analyze.sh` runs either engine on a single function, see
+`scripts/casestudy/README.md`.
 
-## Collecting Results
-Use the script `/clou/scripts/table.sh` to generate a table of results.
-To collect results for all benchmarks, where the output (all output directories of the form `$BENCH-$TYPE-$XMIT-out`) is in directory `$OUTDIR`, use the following command:
-```bash
-/clou/scripts/table.sh -d $OUTDIR -a
-```
-The script will emit warnings for any missing results (e.g., if you forgot to run benchmark `pht` with `TYPE=v1` and `XMIT=uct`) and will produce question marks in the table for those entries.
+Soundness tests against the SMT detector:
 
-# Citing Clou
-Clou is described in its accompanying
-[ISCA 2022 paper](https://doi.org/10.1145/3470496.3527412).
+    python3 scripts/soundness/metamorphic.py
+    python3 scripts/soundness/oracle_fuzz.py -n 1000 --seed 1
+    python3 scripts/soundness/oracle_fuzz.py -n 500 --seed 1 --mode branch-predicate
+
+The fuzzing numbers in the paper come from seeds 1 to 7 with 1000 functions in
+address mode and seeds 1 to 4 with 500 functions in control mode. The fuzzers
+keep a directory per run under `$TMPDIR`, so point it at a disk with some room
+for long runs.
+
+Unit tests:
+
+    (cd build-clean && ctest)
+    (cd tools/axtypes && PYTHONPATH=. python3 -m unittest discover -s tests)
+
+## Clou
+
+The analyser this work builds on is Clou, by Nicholas Mosier, Hanna Lachnitt,
+Hamed Nemati and Caroline Trippel at Stanford University, described in
+[Axiomatic Hardware-Software Contracts for Security](https://doi.org/10.1145/3470496.3527412)
+(ISCA 2022). The original code is at <https://github.com/nmosier/clou>. Clou's
+licence (BSD 3-Clause) is in `LICENSE`. If you use the Clou part of this
+repository, please cite that paper as well.
